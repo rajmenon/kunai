@@ -317,6 +317,8 @@ export interface SidebarProps {
   onNewTempFile?: () => void;
   onNewFolder?: (parentPath?: string) => void;
   onDeleteEntry?: (path: string) => void;
+  onDragFileOut?: (opts: { path?: string | null; tempName?: string; tempContent?: string }) => void;
+  onRevealInExplorer?: (path: string) => void;
   recentFiles?: RecentFileEntry[];
   onOpenRecentFile?: (entry: RecentFileEntry) => void;
   onClearRecentFiles?: () => void;
@@ -397,6 +399,8 @@ export interface TabBarProps {
   onCloseTabsToLeft: (anchorId: string) => void;
   onCloseAllTabs: () => void;
   onCopyTabPath?: (path: string) => void;
+  onDragFileOut?: (opts: { path?: string | null; tempName?: string; tempContent?: string }) => void;
+  onRevealInExplorer?: (path: string) => void;
   onPinTab: (id: string) => void;
   onNewTab: () => void;
   onFormatActive: () => void;

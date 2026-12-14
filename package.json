@@ -1,7 +1,7 @@
 {
   "name": "kunai",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Kunai — Sublime/Zed-class smart code & text editor with Notepad++ utilities and native modern format support",
   "type": "module",
   "scripts": {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import type {
   CommandItem,
@@ -45,8 +46,10 @@ import {
   queryJson,
   readBinaryFile,
   readFileSmart,
+  revealInExplorer,
   savePersistedSession,
   searchWorkspace,
+  startFileDrag,
   transformText,
   triggerBrowserDownload,
   validateDocument,
@@ -289,6 +292,7 @@ export default function App() {
   const [docStats, setDocStats] = useState<DocStats | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const draggingOutRef = useRef<boolean>(false);
 
   const editorRef = useRef<EditorHandle>(null);
   const untitledCounterRef = useRef<number>(1);
@@ -1854,7 +1858,76 @@ export default function App() {
     handleToggleSideBySidePreview,
   ]);
 
-  // Drag & drop local files onto editor window
+  const handleDragFileOut = useCallback(
+    async (opts: { path?: string | null; tempName?: string; tempContent?: string }) => {
+      if (!inTauri || draggingOutRef.current) return;
+      draggingOutRef.current = true;
+      setIsDraggingFile(false);
+      try {
+        await startFileDrag(opts);
+      } catch (err) {
+        showToast(
+          "Could not start file drag",
+          err instanceof Error ? err.message : String(err),
+          "error"
+        );
+      } finally {
+        window.setTimeout(() => {
+          draggingOutRef.current = false;
+        }, 150);
+      }
+    },
+    [inTauri, showToast]
+  );
+
+  const handleRevealInExplorer = useCallback(
+    async (path: string) => {
+      try {
+        await revealInExplorer(path);
+      } catch (err) {
+        showToast(
+          "Reveal in Explorer failed",
+          err instanceof Error ? err.message : String(err),
+          "error"
+        );
+      }
+    },
+    [showToast]
+  );
+
+  // Native Tauri v2 drag-in listener (opens real disk paths when dropping files onto Kunai)
+  useEffect(() => {
+    if (!inTauri) return;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (draggingOutRef.current) {
+          setIsDraggingFile(false);
+          return;
+        }
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setIsDraggingFile(true);
+        } else if (payload.type === "leave") {
+          setIsDraggingFile(false);
+        } else if (payload.type === "drop") {
+          setIsDraggingFile(false);
+          for (const filePath of payload.paths) {
+            void handleOpenFileByPath(filePath);
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, [inTauri, handleOpenFileByPath]);
+
+  // Drag & drop local files onto editor window (browser fallback)
   const handleDrop = useCallback(
     async (e: React.DragEvent) => {
       e.preventDefault();
@@ -2575,6 +2648,8 @@ export default function App() {
           onNewTempFile={handleNewTab}
           onNewFolder={(p) => void handleNewFolderInTree(p)}
           onDeleteEntry={(p) => void handleDeleteEntry(p)}
+          onDragFileOut={(opts) => void handleDragFileOut(opts)}
+          onRevealInExplorer={(p) => void handleRevealInExplorer(p)}
           recentFiles={recentFiles}
           onOpenRecentFile={(entry) => void handleOpenRecentFile(entry)}
           onClearRecentFiles={() => setRecentFiles([])}
@@ -2624,6 +2699,8 @@ export default function App() {
             onCloseTabsToLeft={handleCloseTabsToLeft}
             onCloseAllTabs={handleCloseAllTabs}
             onCopyTabPath={(p) => handleCopyText(p, "Copied file path")}
+            onDragFileOut={(opts) => void handleDragFileOut(opts)}
+            onRevealInExplorer={(p) => void handleRevealInExplorer(p)}
             onPinTab={handlePinTab}
             onNewTab={handleNewTab}
             onFormatActive={() => void handleFormatDocument(false)}

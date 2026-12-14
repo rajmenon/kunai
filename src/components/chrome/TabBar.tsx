@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Plus, X, Pin, Sparkles, Eye, ShieldAlert, Columns2, Copy } from "lucide-react";
+import { Plus, X, Pin, Sparkles, Eye, ShieldAlert, Columns2, Copy, FolderOpen } from "lucide-react";
 import type { LanguageId, TabBarProps } from "../../types/editor";
 
 const LANG_META: Record<LanguageId, { color: string; badge: string }> = {
@@ -35,6 +35,8 @@ export const TabBar: React.FC<TabBarProps> = ({
   onCloseTabsToLeft,
   onCloseAllTabs,
   onCopyTabPath,
+  onDragFileOut,
+  onRevealInExplorer,
   onPinTab,
   onNewTab,
   onFormatActive,
@@ -50,6 +52,45 @@ export const TabBar: React.FC<TabBarProps> = ({
     y: number;
   } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const suppressTabClickRef = useRef<boolean>(false);
+
+  const beginTabFileDrag = (
+    e: React.MouseEvent,
+    tab: { path: string | null; title: string; content: string; isBinary?: boolean }
+  ) => {
+    if (e.button !== 0 || !onDragFileOut) return;
+    // Ignore clicks on Pin / Close buttons inside the tab
+    if ((e.target as HTMLElement).closest("button")) return;
+    if (tab.path?.startsWith("demo://")) return;
+    if (!tab.path && tab.isBinary) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (started) return;
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 8) {
+        started = true;
+        suppressTabClickRef.current = true;
+        cleanup();
+        onDragFileOut({
+          path: tab.path,
+          tempName: tab.path ? undefined : tab.title,
+          tempContent: tab.path ? undefined : tab.content,
+        });
+        window.setTimeout(() => {
+          suppressTabClickRef.current = false;
+        }, 250);
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+  };
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -120,8 +161,16 @@ export const TabBar: React.FC<TabBarProps> = ({
               key={tab.id}
               role="tab"
               aria-selected={isActive}
-              title={tab.path ?? tab.title}
-              onClick={() => onSelectTab(tab.id)}
+              title={
+                tab.path && !tab.path.startsWith("demo://")
+                  ? `${tab.path}\nDrag tab to attach file to email or another app`
+                  : tab.title
+              }
+              onMouseDown={(e) => beginTabFileDrag(e, tab)}
+              onClick={() => {
+                if (suppressTabClickRef.current) return;
+                onSelectTab(tab.id);
+              }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 const maxX = Math.max(8, window.innerWidth - 220);
@@ -520,6 +569,25 @@ export const TabBar: React.FC<TabBarProps> = ({
                 <span>{targetTab.isPinned ? "Unpin Tab" : "Pin Tab"}</span>
               </span>
             </button>
+
+            {targetTab.path && !targetTab.path.startsWith("demo://") && onRevealInExplorer && (
+              <button
+                type="button"
+                role="menuitem"
+                style={menuItemStyle(false)}
+                onMouseEnter={(e) => hoverOn(e, false)}
+                onMouseLeave={hoverOff}
+                onClick={() => {
+                  setContextMenu(null);
+                  if (targetTab.path) onRevealInExplorer(targetTab.path);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <FolderOpen size={11} />
+                  <span>Reveal in File Explorer</span>
+                </span>
+              </button>
+            )}
 
             {targetTab.path && onCopyTabPath && (
               <button

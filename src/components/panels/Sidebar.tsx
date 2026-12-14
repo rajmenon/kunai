@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   FolderTree,
   Search,
@@ -19,6 +19,7 @@ import {
   Loader2,
   Clock,
   FileText,
+  ExternalLink,
 } from "lucide-react";
 import type {
   EditorTab,
@@ -248,6 +249,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewTempFile,
   onNewFolder,
   onDeleteEntry,
+  onDragFileOut,
+  onRevealInExplorer,
   recentFiles,
   onOpenRecentFile,
   onClearRecentFiles,
@@ -271,6 +274,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [hoveredPath, setHoveredPath] = useState<string | null>(null);
   const [recentOpen, setRecentOpen] = useState<boolean>(true);
+  const suppressClickRef = useRef<boolean>(false);
+
+  const beginNativeFileDrag = (
+    e: React.MouseEvent,
+    payload: { path?: string | null; tempName?: string; tempContent?: string }
+  ) => {
+    if (e.button !== 0 || !onDragFileOut) return;
+    if (!payload.path && !payload.tempName) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (started) return;
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 6) {
+        started = true;
+        suppressClickRef.current = true;
+        cleanup();
+        onDragFileOut(payload);
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 250);
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+  };
 
   // Reset expanded state when switching workspaces
   useEffect(() => {
@@ -347,10 +381,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return (
         <div key={node.path}>
           <div
-            onClick={() => (isDir ? toggleDir(node) : onOpenFile(node.path))}
+            onMouseDown={(e) => {
+              if (!isDir && !node.path.startsWith("demo://")) {
+                beginNativeFileDrag(e, { path: node.path });
+              }
+            }}
+            onClick={() => {
+              if (suppressClickRef.current) return;
+              if (isDir) toggleDir(node);
+              else onOpenFile(node.path);
+            }}
             onMouseEnter={() => setHoveredPath(node.path)}
             onMouseLeave={() => setHoveredPath((cur) => (cur === node.path ? null : cur))}
-            title={node.path}
+            title={isDir ? node.path : `${node.path}\nDrag to attach to email or another app`}
             style={{
               display: "flex",
               alignItems: "center",
@@ -421,6 +464,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     style={tinyActionBtn}
                   >
                     <FilePlus2 size={11} />
+                  </button>
+                )}
+                {onRevealInExplorer && !node.path.startsWith("demo://") && (
+                  <button
+                    type="button"
+                    title="Reveal in File Explorer"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRevealInExplorer(node.path);
+                    }}
+                    style={tinyActionBtn}
+                  >
+                    <ExternalLink size={11} />
                   </button>
                 )}
                 {onDeleteEntry && (

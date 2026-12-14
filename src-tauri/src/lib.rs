@@ -1,4 +1,5 @@
 pub mod associations;
+pub mod drag;
 pub mod formatters;
 pub mod fs_ops;
 pub mod transforms;
@@ -115,6 +116,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             browser::open_mini_browser,
             browser::open_pdf_system_viewer,
+            drag::start_file_drag,
+            drag::reveal_in_explorer,
             associations::get_launch_args,
             associations::get_file_association_status,
             associations::register_file_associations,

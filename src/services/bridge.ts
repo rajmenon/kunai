@@ -208,6 +208,28 @@ export async function openPdfSystemViewer(path: string): Promise<void> {
   await invoke("open_pdf_system_viewer", { path });
 }
 
+export async function startFileDrag(opts: {
+  path?: string | null;
+  tempName?: string;
+  tempContent?: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "unsupported";
+  }
+  return invoke<string>("start_file_drag", {
+    path: opts.path ?? null,
+    tempName: opts.tempName ?? null,
+    tempContent: opts.tempContent ?? null,
+  });
+}
+
+export async function revealInExplorer(path: string): Promise<void> {
+  if (!isTauriRuntime() || path.startsWith("demo://")) {
+    throw new Error("Reveal in File Explorer requires a local file in the desktop app.");
+  }
+  await invoke("reveal_in_explorer", { path });
+}
+
 export async function getLaunchArgs(): Promise<LaunchTarget[]> {
   if (!isTauriRuntime()) return [];
   try {

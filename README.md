@@ -58,7 +58,7 @@ Scriptable and executable files (`.html`, `.svg`, `.js`, `.ts`, `.sh`, `.rs`, et
   - `Ctrl+Shift+F` — Multi-core parallel Rust workspace search with live Stop & millisecond timing
   - `Ctrl+Shift+T` — Reopen last closed file or temporary buffer
   - `Ctrl+,` — Settings: Startup mode, Hot Exit, and Windows native file associations
-- **Blistering-Fast Lazy Explorer**: Shallow 1-level directory loading with zero recursive stalls on large folders — subfolders expand lazily on click.
+- **Blistering-Fast Lazy Explorer & Native Drag-and-Drop**: Shallow 1-level directory loading with zero recursive stalls on large folders — subfolders expand lazily on click, drag files out of Explorer or Tabs straight into Outlook/Gmail/Explorer via native Windows Shell OLE (`SHDoDragDrop`), drag files in with real disk paths, or click **Reveal in File Explorer**.
 - **Hot Exit & Temp Buffer Persistence**: Automatically remembers open files, unsaved edits, and new/temporary scratchpad buffers across restarts, plus a **Recent & Temp** drawer in Explorer.
 - **Tab Management & Themes**: Right-click any tab for **Close Others**, **Close to the Right**, **Close to the Left**, **Close All**, **Pin/Unpin**, and **Copy Path**; Sublime-style minimap, code folding, and 4 built-in themes (**Zed One Dark**, **Sublime Mariana**, **Tokyo Night**, **Catppuccin Latte**).
 - **Windows Native File Associations (`HKCU`)**: Link Kunai to any supported file types (`.md`, `.json`, `.yaml`, `.toml`, `.xml`, `.csv`, `.pdf`, `.rs`, `.ts`, `.py`, etc.) plus Explorer **"Open with Kunai"** right-click menu — zero Administrator elevation required.
