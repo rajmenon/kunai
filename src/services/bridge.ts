@@ -4,8 +4,12 @@ import type {
   BinaryFilePayload,
   DiffResult,
   DocStats,
+  FileAssociationStatus,
   FilePayload,
   FormatResult,
+  LaunchTarget,
+  PersistedSession,
+  QuickFileEntry,
   SearchMatch,
   TransformResult,
   TreeNode,
@@ -137,6 +141,181 @@ export async function writeFileSmart(
   };
 }
 
+export async function listDirChildren(dir: string): Promise<TreeNode[]> {
+  if (isTauriRuntime() && !dir.startsWith("demo://")) {
+    return invoke<TreeNode[]>("list_dir_children", { dir });
+  }
+  // Demo workspace fallback: return immediate children under `dir`
+  const fullTree = buildDemoTree(demoFiles);
+  if (dir === DEMO_WORKSPACE_ROOT) {
+    return fullTree;
+  }
+  const findNode = (nodes: TreeNode[]): TreeNode[] | null => {
+    for (const n of nodes) {
+      if (n.path === dir) return n.children ?? [];
+      if (n.children) {
+        const found = findNode(n.children);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  return findNode(fullTree) ?? [];
+}
+
+export async function listWorkspaceFilesQuick(
+  root: string,
+  maxFiles = 2000
+): Promise<QuickFileEntry[]> {
+  if (isTauriRuntime() && !root.startsWith("demo://")) {
+    return invoke<QuickFileEntry[]>("list_workspace_files_quick", {
+      root,
+      maxFiles,
+    });
+  }
+  const out: QuickFileEntry[] = [];
+  const prefix = DEMO_WORKSPACE_ROOT + "/";
+  for (const fullPath of demoFiles.keys()) {
+    const rel = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+    const name = getFileName(fullPath);
+    const dot = name.lastIndexOf(".");
+    out.push({
+      path: fullPath,
+      name,
+      relative_path: rel,
+      extension: dot > 0 ? name.slice(dot + 1).toLowerCase() : null,
+    });
+  }
+  return out;
+}
+
+export async function openMiniBrowser(url: string): Promise<void> {
+  const clean = url.trim();
+  if (!/^https?:\/\//i.test(clean)) {
+    throw new Error("Only http:// and https:// URLs are supported.");
+  }
+  if (isTauriRuntime()) {
+    await invoke("open_mini_browser", { url: clean });
+    return;
+  }
+  window.open(clean, "_blank", "noopener,noreferrer");
+}
+
+export async function openPdfSystemViewer(path: string): Promise<void> {
+  if (!isTauriRuntime() || path.startsWith("demo://")) {
+    throw new Error("System PDF viewer launch requires a local file in the desktop app.");
+  }
+  await invoke("open_pdf_system_viewer", { path });
+}
+
+export async function getLaunchArgs(): Promise<LaunchTarget[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<LaunchTarget[]>("get_launch_args");
+  } catch {
+    return [];
+  }
+}
+
+const SESSION_LOCAL_KEY = "kunai-session-v1";
+
+export async function loadPersistedSession(): Promise<PersistedSession | null> {
+  if (isTauriRuntime()) {
+    try {
+      const raw = await invoke<string | null>("load_session");
+      if (raw) {
+        const parsed = JSON.parse(raw) as PersistedSession;
+        if (parsed && parsed.version === 1 && Array.isArray(parsed.tabs)) {
+          return parsed;
+        }
+      }
+    } catch {
+      // fall through to localStorage backup
+    }
+  }
+  try {
+    const raw = localStorage.getItem(SESSION_LOCAL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedSession;
+    if (parsed && parsed.version === 1 && Array.isArray(parsed.tabs)) {
+      return parsed;
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return null;
+}
+
+export async function savePersistedSession(session: PersistedSession): Promise<void> {
+  const serialized = JSON.stringify(session);
+  if (isTauriRuntime()) {
+    try {
+      await invoke("save_session", { json: serialized });
+    } catch {
+      // fall through to localStorage
+    }
+  }
+  try {
+    // Keep localStorage copy within safe quota (~2.5 MB)
+    if (serialized.length < 2_500_000) {
+      localStorage.setItem(SESSION_LOCAL_KEY, serialized);
+    }
+  } catch {
+    // ignore localStorage quota errors when native session.json succeeded
+  }
+}
+
+export async function getFileAssociationStatus(): Promise<FileAssociationStatus> {
+  if (isTauriRuntime()) {
+    return invoke<FileAssociationStatus>("get_file_association_status");
+  }
+  return {
+    supported: false,
+    exe_path: "",
+    context_menu_linked: false,
+    extensions: [
+      { extension: "md", group: "Documents & Data", description: "Markdown Document", linked: false },
+      { extension: "json", group: "Documents & Data", description: "JSON Data", linked: false },
+      { extension: "yaml", group: "Documents & Data", description: "YAML Document", linked: false },
+      { extension: "toml", group: "Documents & Data", description: "TOML Configuration", linked: false },
+      { extension: "xml", group: "Documents & Data", description: "XML Document", linked: false },
+      { extension: "csv", group: "Documents & Data", description: "CSV Spreadsheet", linked: false },
+      { extension: "pdf", group: "Documents & Data", description: "PDF Document", linked: false },
+      { extension: "css", group: "Web & Query", description: "CSS Stylesheet", linked: false },
+      { extension: "sql", group: "Web & Query", description: "SQL Query", linked: false },
+      { extension: "txt", group: "Code & Text", description: "Plain Text", linked: false },
+      { extension: "rs", group: "Code & Text", description: "Rust Source", linked: false },
+      { extension: "ts", group: "Code & Text", description: "TypeScript Source", linked: false },
+    ],
+  };
+}
+
+export async function registerFileAssociations(
+  extensions: string[],
+  includeContextMenu: boolean
+): Promise<FileAssociationStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("File type linking requires the native Windows Kunai desktop app.");
+  }
+  return invoke<FileAssociationStatus>("register_file_associations", {
+    extensions,
+    includeContextMenu,
+  });
+}
+
+export async function unregisterFileAssociations(
+  extensions: string[],
+  removeContextMenu: boolean
+): Promise<FileAssociationStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("File type unlinking requires the native Windows Kunai desktop app.");
+  }
+  return invoke<FileAssociationStatus>("unregister_file_associations", {
+    extensions,
+    removeContextMenu,
+  });
+}
+
 export async function listWorkspaceTree(
   root: string,
   maxDepth?: number
@@ -144,7 +323,7 @@ export async function listWorkspaceTree(
   if (isTauriRuntime() && !root.startsWith("demo://")) {
     return invoke<TreeNode[]>("list_workspace_tree", {
       root,
-      maxDepth: maxDepth ?? 8,
+      maxDepth: maxDepth ?? 0,
     });
   }
   return buildDemoTree(demoFiles);
@@ -185,6 +364,12 @@ export async function deleteFsEntry(path: string): Promise<void> {
     if (key.startsWith(prefix)) {
       demoFiles.delete(key);
     }
+  }
+}
+
+export async function cancelWorkspaceSearch(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("cancel_workspace_search").catch(() => {});
   }
 }
 

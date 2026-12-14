@@ -474,12 +474,12 @@ textarea {
   position: fixed;
   right: 16px;
   bottom: 38px;
-  z-index: 80;
+  z-index: 300;
   display: flex;
   flex-direction: column;
   gap: 8px;
   pointer-events: none;
-  max-width: 360px;
+  max-width: 380px;
 }
 
 .kunai-toast {
@@ -698,6 +698,166 @@ textarea {
   height: 16px;
   background: var(--border);
   margin: 0 2px;
+}
+
+@keyframes kunai-spin-anim {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.kunai-spin {
+  animation: kunai-spin-anim 0.85s linear infinite;
+}
+
+.kunai-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-sans);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.kunai-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.kunai-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.kunai-btn.primary:hover {
+  filter: brightness(1.08);
+}
+
+/* ==========================================================================
+   Native Print Stylesheet (PDF Multi-Page Canvas + Clean Paper Docs)
+   ========================================================================== */
+
+#kunai-print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 10mm;
+  }
+
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  #root,
+  .kunai-app {
+    display: none !important;
+  }
+
+  #kunai-print-root {
+    display: block !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  #kunai-print-root[data-print-mode="pdf"] {
+    margin: 0;
+    padding: 0;
+  }
+
+  .kunai-print-pdf-page {
+    page-break-after: always;
+    break-after: page;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 0;
+  }
+
+  .kunai-print-pdf-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  .kunai-print-pdf-page img {
+    max-width: 100%;
+    max-height: 98vh;
+    width: auto;
+    height: auto;
+    display: block;
+  }
+
+  .kunai-print-doc-header {
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    color: #4b5563;
+    border-bottom: 1px solid #d1d5db;
+    padding-bottom: 6px;
+    margin-bottom: 14px;
+  }
+
+  .kunai-print-code-body {
+    margin: 0;
+    font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    font-size: 9.5pt;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #111827;
+  }
+
+  .kunai-print-md-body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 10.5pt;
+    line-height: 1.6;
+    color: #111827;
+  }
+
+  .kunai-print-md-body pre,
+  .kunai-print-md-body code {
+    font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    background: #f3f4f6;
+    border-radius: 4px;
+  }
+
+  .kunai-print-md-body pre {
+    padding: 10px 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border: 1px solid #e5e7eb;
+  }
+
+  .kunai-print-md-body table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 12px 0;
+  }
+
+  .kunai-print-md-body th,
+  .kunai-print-md-body td {
+    border: 1px solid #d1d5db;
+    padding: 6px 8px;
+    text-align: left;
+  }
 }
 
 

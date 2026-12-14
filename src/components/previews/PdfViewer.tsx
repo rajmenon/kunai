@@ -17,13 +17,18 @@ import {
   X,
   BookOpen,
   AlertTriangle,
+  Printer,
+  ExternalLink,
 } from "lucide-react";
 import { base64ToUint8Array } from "../../utils/samplePdf";
+import { parsePageRange, printPdfPages } from "../../utils/print";
+import { openPdfSystemViewer } from "../../services/bridge";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export interface PdfViewerProps {
   title: string;
+  filePath?: string | null;
   base64Data: string;
   sizeBytes?: number;
   onExtractTextToTab?: (title: string, extractedText: string) => void;
@@ -390,6 +395,7 @@ PdfThumbnail.displayName = "PdfThumbnail";
 
 export const PdfViewer: React.FC<PdfViewerProps> = ({
   title,
+  filePath,
   base64Data,
   sizeBytes,
   onExtractTextToTab,
@@ -425,6 +431,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
+  const [printMenuOpen, setPrintMenuOpen] = useState(false);
+  const [printMode, setPrintMode] = useState<"current" | "range" | "all">("current");
+  const [printRangeInput, setPrintRangeInput] = useState("1");
+  const [printProgress, setPrintProgress] = useState<string | null>(null);
+  const [printError, setPrintError] = useState<string | null>(null);
+  const printAbortRef = useRef<AbortController | null>(null);
 
   const pageTextCacheRef = useRef<Map<number, string>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -713,6 +725,90 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, [pdfDoc, getPageText, onExtractTextToTab, onCopyText, title]);
 
+  const openPrintPopover = useCallback(() => {
+    setPrintError(null);
+    // Default to "all" only for tiny PDFs (<= 10 pages); default to "current" for larger PDFs!
+    if (numPages > 0 && numPages <= 10) {
+      setPrintMode("all");
+    } else {
+      setPrintMode("current");
+      setPrintRangeInput(
+        numPages > 1 ? `${currentPage}-${Math.min(numPages, currentPage + 4)}` : "1"
+      );
+    }
+    setPrintMenuOpen((v) => !v);
+  }, [numPages, currentPage]);
+
+  const handleCancelPrint = useCallback(() => {
+    printAbortRef.current?.abort();
+    printAbortRef.current = null;
+    setPrintProgress(null);
+  }, []);
+
+  const handleExecutePrint = useCallback(async () => {
+    if (!pdfDoc || printProgress) return;
+    setPrintError(null);
+
+    let pages: number[] = [];
+    if (printMode === "current") {
+      pages = [currentPage];
+    } else if (printMode === "range") {
+      pages = parsePageRange(printRangeInput, numPages);
+      if (pages.length === 0) {
+        setPrintError(`Enter a valid page range between 1 and ${numPages} (e.g. 1-5, 12).`);
+        return;
+      }
+    } else {
+      pages = Array.from({ length: numPages }, (_, i) => i + 1);
+    }
+
+    const controller = new AbortController();
+    printAbortRef.current = controller;
+    setPrintMenuOpen(false);
+    setPrintProgress(`Preparing 1/${pages.length}…`);
+
+    try {
+      await printPdfPages(pdfDoc, pages, rotation, {
+        signal: controller.signal,
+        onProgress: (curr, total) => {
+          setPrintProgress(`Printing ${curr}/${total}…`);
+        },
+      });
+    } catch (err) {
+      setPrintError(err instanceof Error ? err.message : "Print failed.");
+    } finally {
+      printAbortRef.current = null;
+      setPrintProgress(null);
+    }
+  }, [pdfDoc, printProgress, printMode, currentPage, printRangeInput, numPages, rotation]);
+
+  const handleOpenSystemPdfPrint = useCallback(async () => {
+    if (!filePath) return;
+    setPrintError(null);
+    try {
+      await openPdfSystemViewer(filePath);
+      setPrintMenuOpen(false);
+    } catch (err) {
+      setPrintError(err instanceof Error ? err.message : "Could not open system PDF viewer.");
+    }
+  }, [filePath]);
+
+  // Abort any in-flight print if user switches tabs or unmounts
+  useEffect(() => {
+    return () => {
+      printAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Listen for global Print command triggered from TitleBar or Command Palette
+  useEffect(() => {
+    const onGlobalPrint = () => {
+      openPrintPopover();
+    };
+    window.addEventListener("kunai:print-pdf", onGlobalPrint);
+    return () => window.removeEventListener("kunai:print-pdf", onGlobalPrint);
+  }, [openPrintPopover]);
+
   // Keyboard shortcuts scoped to PDF viewer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -986,6 +1082,30 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <span>{isExtracting ? "Extracting…" : "Extract Text"}</span>
           </button>
 
+          {printProgress ? (
+            <button
+              type="button"
+              className="kunai-pdf-btn text active"
+              onClick={handleCancelPrint}
+              title="Click to cancel print preparation"
+              style={{ color: "var(--warning)", borderColor: "var(--warning)" }}
+            >
+              <X size={13} />
+              <span>{printProgress} (Cancel)</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`kunai-pdf-btn text ${printMenuOpen ? "active" : ""}`}
+              onClick={openPrintPopover}
+              disabled={!pdfDoc}
+              title="Print current page, custom range, or open in system PDF viewer"
+            >
+              <Printer size={13} />
+              <span>Print</span>
+            </button>
+          )}
+
           <span
             title="Rendered strictly onto HTML5 Canvas with PDF scripting disabled (enableScripting: false, isEvalSupported: false, zero iframes)"
             style={{
@@ -1019,6 +1139,145 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Fast PDF Print Bar (Page Range + Current Page + Instant Native System Viewer) */}
+      {printMenuOpen && pdfDoc && (
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "8px 12px",
+            background: "var(--bg-elevated)",
+            borderBottom: "1px solid var(--border-strong)",
+            fontSize: 12,
+          }}
+        >
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <span style={{ fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Printer size={13} style={{ color: "var(--accent)" }} />
+              Print PDF:
+            </span>
+
+            <button
+              type="button"
+              className={`kunai-pdf-btn text ${printMode === "current" ? "active" : ""}`}
+              onClick={() => setPrintMode("current")}
+            >
+              Current Page (p.{currentPage})
+            </button>
+
+            <button
+              type="button"
+              className={`kunai-pdf-btn text ${printMode === "range" ? "active" : ""}`}
+              onClick={() => setPrintMode("range")}
+            >
+              Page Range
+            </button>
+
+            {printMode === "range" && (
+              <input
+                type="text"
+                value={printRangeInput}
+                onChange={(e) => setPrintRangeInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleExecutePrint();
+                }}
+                placeholder={`e.g. 1-5, 12 (max ${numPages})`}
+                aria-label="PDF print page range"
+                style={{
+                  width: 150,
+                  height: 24,
+                  padding: "0 8px",
+                  borderRadius: 4,
+                  border: "1px solid var(--accent-border)",
+                  background: "var(--bg-primary)",
+                  color: "var(--text-primary)",
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 11.5,
+                }}
+              />
+            )}
+
+            <button
+              type="button"
+              className={`kunai-pdf-btn text ${printMode === "all" ? "active" : ""}`}
+              onClick={() => setPrintMode("all")}
+              title={
+                numPages > 50
+                  ? `Large document (${numPages} pages) — prefer Page Range or System Vector Print`
+                  : `Print all ${numPages} pages`
+              }
+            >
+              All ({numPages})
+            </button>
+
+            {printMode === "all" && numPages > 50 && (
+              <span style={{ fontSize: 11, color: "var(--warning)" }}>
+                Large PDF ({numPages} pages) — use Page Range or System Vector Print for instant speed
+              </span>
+            )}
+
+            {printError && (
+              <span style={{ fontSize: 11, color: "var(--danger)" }}>{printError}</span>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {filePath && !filePath.startsWith("demo://") && (
+              <button
+                type="button"
+                className="kunai-pdf-btn text"
+                onClick={() => void handleOpenSystemPdfPrint()}
+                title="Open directly in Windows native PDF viewer for instant vector printing of large PDFs"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <ExternalLink size={12} />
+                <span>System Vector Print</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleExecutePrint()}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                height: 25,
+                padding: "0 11px",
+                borderRadius: 5,
+                border: "1px solid var(--accent)",
+                background: "var(--accent)",
+                color: "#ffffff",
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              <Printer size={12} />
+              <span>
+                {printMode === "current"
+                  ? `Print p.${currentPage}`
+                  : printMode === "range"
+                    ? "Print Range"
+                    : `Print ${numPages}p`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="kunai-pdf-btn"
+              onClick={() => setPrintMenuOpen(false)}
+              title="Close Print Bar"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* In-PDF Search Bar */}
       {searchOpen && (

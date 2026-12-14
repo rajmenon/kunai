@@ -12,7 +12,10 @@ import type {
   LanguageId,
   LineEnding,
   PaletteMode,
+  PersistedSession,
+  PersistedTab,
   QuickOpenFileItem,
+  RecentFileEntry,
   SearchMatch,
   SidebarView,
   SplitMode,
@@ -21,6 +24,7 @@ import type {
   TreeNode,
 } from "./types/editor";
 import {
+  cancelWorkspaceSearch,
   computeDiff,
   computeStats,
   convertFormat,
@@ -28,15 +32,20 @@ import {
   deleteFsEntry,
   formatDocument,
   getDemoWorkspaceInfo,
+  getLaunchArgs,
   isPdfPath,
   isTauriRuntime,
-  listWorkspaceTree,
+  listDirChildren,
+  listWorkspaceFilesQuick,
+  loadPersistedSession,
+  openMiniBrowser,
   pickOpenFile,
   pickOpenFolder,
   pickSaveAsPath,
   queryJson,
   readBinaryFile,
   readFileSmart,
+  savePersistedSession,
   searchWorkspace,
   transformText,
   triggerBrowserDownload,
@@ -56,32 +65,82 @@ import { TabBar } from "./components/chrome/TabBar";
 import { StatusBar } from "./components/chrome/StatusBar";
 import { Sidebar } from "./components/panels/Sidebar";
 import { CommandPalette } from "./components/overlays/CommandPalette";
+import { SettingsModal } from "./components/overlays/SettingsModal";
 import { FormatPreview } from "./components/previews/FormatPreview";
 import { PdfViewer } from "./components/previews/PdfViewer";
+import { HtmlBrowserPane } from "./components/previews/HtmlBrowserPane";
 import { uint8ArrayToBase64 } from "./utils/samplePdf";
+import { printMarkdownDocument, printTextDocument } from "./utils/print";
 
 const SETTINGS_STORAGE_KEY = "kunai-settings-v1";
+const LAST_WORKSPACE_KEY = "kunai-last-workspace-v1";
 
-const DEFAULT_SETTINGS: EditorSettings = {
-  theme: "zed-dark",
-  fontSize: 13.5,
-  tabSize: 2,
-  useTabs: false,
-  wordWrap: false,
-  showMinimap: true,
-  showLineNumbers: true,
-  alwaysOpenInPreview: false,
-};
+function getDefaultSettings(): EditorSettings {
+  return {
+    theme: "zed-dark",
+    fontSize: 13.5,
+    tabSize: 2,
+    useTabs: false,
+    wordWrap: false,
+    showMinimap: true,
+    showLineNumbers: true,
+    alwaysOpenInPreview: false,
+    // Off by default on desktop Tauri app; on in standalone web browser preview
+    openDemoOnStartup: !isTauriRuntime(),
+    rememberLastWorkspace: true,
+    restorePreviousSession: true,
+  };
+}
 
 function loadSavedSettings(): EditorSettings {
+  const defaults = getDefaultSettings();
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<EditorSettings>;
-    return { ...DEFAULT_SETTINGS, ...parsed };
+    return { ...defaults, ...parsed };
   } catch {
-    return DEFAULT_SETTINGS;
+    return defaults;
   }
+}
+
+function loadLastWorkspace(): { root: string; name: string } | null {
+  try {
+    const raw = localStorage.getItem(LAST_WORKSPACE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { root?: string; name?: string };
+    if (parsed.root && !parsed.root.startsWith("demo://")) {
+      return { root: parsed.root, name: parsed.name || parsed.root };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastWorkspace(root: string | null, name: string): void {
+  try {
+    if (!root || root.startsWith("demo://")) return;
+    localStorage.setItem(LAST_WORKSPACE_KEY, JSON.stringify({ root, name }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function spliceDirChildren(
+  nodes: TreeNode[],
+  targetPath: string,
+  children: TreeNode[]
+): TreeNode[] {
+  return nodes.map((node) => {
+    if (node.path === targetPath) {
+      return { ...node, children };
+    }
+    if (node.is_dir && node.children && node.children.length > 0) {
+      return { ...node, children: spliceDirChildren(node.children, targetPath, children) };
+    }
+    return node;
+  });
 }
 
 function makeTabId(): string {
@@ -153,11 +212,18 @@ function flattenTreeFiles(
 export default function App() {
   const inTauri = useMemo(() => isTauriRuntime(), []);
   const demoInfo = useMemo(() => getDemoWorkspaceInfo(), []);
+  const initialSettings = useMemo(() => loadSavedSettings(), []);
+  const initialLastWorkspace = useMemo(
+    () => (initialSettings.rememberLastWorkspace ? loadLastWorkspace() : null),
+    [initialSettings.rememberLastWorkspace]
+  );
 
-  const [settings, setSettings] = useState<EditorSettings>(loadSavedSettings);
-  const [tabs, setTabs] = useState<EditorTab[]>(createInitialTabs);
-  const [activeTabId, setActiveTabId] = useState<string>(
-    () => createInitialTabs()[0]?.id ?? ""
+  const [settings, setSettings] = useState<EditorSettings>(initialSettings);
+  const [tabs, setTabs] = useState<EditorTab[]>(() =>
+    initialSettings.openDemoOnStartup ? createInitialTabs() : []
+  );
+  const [activeTabId, setActiveTabId] = useState<string>(() =>
+    initialSettings.openDemoOnStartup ? (createInitialTabs()[0]?.id ?? "") : ""
   );
 
   const effectiveActiveTabId = useMemo(() => {
@@ -185,13 +251,29 @@ export default function App() {
   const [sidebarView, setSidebarView] = useState<SidebarView>("explorer");
   const [sidebarWidth, setSidebarWidth] = useState<number>(264);
 
-  const [workspaceName, setWorkspaceName] = useState<string>(demoInfo.name);
-  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(demoInfo.root);
+  const [workspaceName, setWorkspaceName] = useState<string>(() => {
+    if (initialSettings.openDemoOnStartup) return demoInfo.name;
+    if (initialLastWorkspace) return initialLastWorkspace.name;
+    return "No Folder";
+  });
+  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(() => {
+    if (initialSettings.openDemoOnStartup) return demoInfo.root;
+    if (initialLastWorkspace) return initialLastWorkspace.root;
+    return null;
+  });
   const [tree, setTree] = useState<TreeNode[]>([]);
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [quickOpenCache, setQuickOpenCache] = useState<QuickOpenFileItem[] | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
+  const sessionHydratedRef = useRef<boolean>(false);
+  const closedTabsRef = useRef<EditorTab[]>([]);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [searchResults, setSearchResults] = useState<SearchMatch[]>([]);
   const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [searchDurationMs, setSearchDurationMs] = useState<number | null>(null);
+  const searchReqIdRef = useRef<number>(0);
 
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>("commands");
@@ -368,24 +450,93 @@ export default function App() {
     setSplitMode("preview-only");
   }, [activeTab, showToast]);
 
-  // Load workspace tree
+  // Fast shallow root load — NEVER recurses entire folder tree on open
   const refreshTree = useCallback(async () => {
-    if (!workspaceRoot) return;
+    if (!workspaceRoot) {
+      setTree([]);
+      setQuickOpenCache(null);
+      return;
+    }
     try {
-      const nodes = await listWorkspaceTree(workspaceRoot, 8);
+      const nodes = await listDirChildren(workspaceRoot);
       setTree(nodes);
+      setQuickOpenCache(null);
     } catch (err) {
       showToast(
-        "Failed to load workspace tree",
+        "Failed to load workspace folder",
         err instanceof Error ? err.message : String(err),
         "error"
       );
     }
   }, [workspaceRoot, showToast]);
 
+  // Lazy-load ONLY the clicked subfolder's immediate children
+  const handleExpandDirectory = useCallback(
+    async (dirPath: string) => {
+      setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
+      try {
+        const children = await listDirChildren(dirPath);
+        setTree((prev) => spliceDirChildren(prev, dirPath, children));
+      } catch (err) {
+        showToast(
+          "Could not read folder",
+          err instanceof Error ? err.message : String(err),
+          "error"
+        );
+      } finally {
+        setLoadingDirs((prev) => {
+          const next = { ...prev };
+          delete next[dirPath];
+          return next;
+        });
+      }
+    },
+    [showToast]
+  );
+
+  // Load demo workspace explicitly on demand
+  const handleLoadDemoWorkspace = useCallback(() => {
+    const starterTabs = createInitialTabs();
+    setWorkspaceRoot(demoInfo.root);
+    setWorkspaceName(demoInfo.name);
+    setTabs(starterTabs);
+    setActiveTabId(starterTabs[0]?.id ?? "");
+    showToast("Demo workspace loaded", "kunai-demo sample files opened", "info");
+  }, [demoInfo, showToast]);
+
   useEffect(() => {
     void refreshTree();
   }, [refreshTree]);
+
+  // Lazily index Quick Open (Ctrl+P) ONLY when user actually opens Quick Open
+  useEffect(() => {
+    if (!paletteOpen || paletteMode !== "files" || !workspaceRoot || quickOpenCache !== null) {
+      return;
+    }
+    let cancelled = false;
+    void listWorkspaceFilesQuick(workspaceRoot, 2000)
+      .then((entries) => {
+        if (cancelled) return;
+        const openPaths = new Set(
+          tabs.map((t) => t.path).filter((p): p is string => Boolean(p))
+        );
+        setQuickOpenCache(
+          entries.map((e) => ({
+            path: e.path,
+            name: e.name,
+            relativePath: e.relative_path,
+            extension: e.extension,
+            isOpen: openPaths.has(e.path),
+          }))
+        );
+      })
+      .catch(() => {
+        // fallback to currently loaded tree nodes
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paletteOpen, paletteMode, workspaceRoot, quickOpenCache, tabs]);
 
   // Live debounced document stats & validation for active tab
   useEffect(() => {
@@ -470,6 +621,17 @@ export default function App() {
     [effectiveActiveTabId]
   );
 
+  const recordRecentEntry = useCallback((entry: RecentFileEntry) => {
+    if (entry.path?.startsWith("demo://")) return;
+    setRecentFiles((prev) => {
+      const filtered = prev.filter((item) => {
+        if (entry.path && item.path) return item.path !== entry.path;
+        return item.id !== entry.id;
+      });
+      return [entry, ...filtered].slice(0, 25);
+    });
+  }, []);
+
   // Open a file by path (focuses existing tab if already open)
   const handleOpenFileByPath = useCallback(
     async (path: string) => {
@@ -502,6 +664,14 @@ export default function App() {
           };
           setTabs((prev) => [...prev, newTab]);
           setActiveTabId(newTab.id);
+          recordRecentEntry({
+            id: newTab.id,
+            title: newTab.title,
+            path: newTab.path,
+            language: newTab.language,
+            isTemp: false,
+            openedAt: Date.now(),
+          });
           return;
         }
         const payload = await readFileSmart(path);
@@ -523,6 +693,14 @@ export default function App() {
         };
         setTabs((prev) => [...prev, newTab]);
         setActiveTabId(newTab.id);
+        recordRecentEntry({
+          id: newTab.id,
+          title: newTab.title,
+          path: newTab.path,
+          language: newTab.language,
+          isTemp: false,
+          openedAt: Date.now(),
+        });
       } catch (err) {
         showToast(
           "Could not open file",
@@ -531,7 +709,7 @@ export default function App() {
         );
       }
     },
-    [tabs, showToast]
+    [tabs, showToast, recordRecentEntry]
   );
 
   const handleOpenFileDialog = useCallback(async () => {
@@ -566,7 +744,7 @@ export default function App() {
         };
         setTabs((prev) => [...prev, newTab]);
         setActiveTabId(newTab.id);
-        void refreshTree();
+        if (!inTauri) void refreshTree();
         return;
       }
       const payload = picked.payload;
@@ -588,7 +766,7 @@ export default function App() {
       };
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(newTab.id);
-      void refreshTree();
+      if (!inTauri) void refreshTree();
     } catch (err) {
       showToast(
         "Open File failed",
@@ -596,7 +774,7 @@ export default function App() {
         "error"
       );
     }
-  }, [tabs, refreshTree, showToast]);
+  }, [tabs, inTauri, refreshTree, showToast]);
 
   const handleOpenFolderDialog = useCallback(async () => {
     try {
@@ -613,6 +791,7 @@ export default function App() {
       }
       setWorkspaceRoot(picked.root);
       setWorkspaceName(picked.name);
+      saveLastWorkspace(picked.root, picked.name);
       showToast("Opened folder", picked.name, "success");
     } catch (err) {
       showToast(
@@ -622,6 +801,279 @@ export default function App() {
       );
     }
   }, [inTauri, showToast]);
+
+  // Restore previous session (real files + unsaved/temp buffers) and CLI launch args on startup
+  const startupHydratedRef = useRef(false);
+  useEffect(() => {
+    if (startupHydratedRef.current) return;
+    startupHydratedRef.current = true;
+
+    void (async () => {
+      const restoredTabs: EditorTab[] = [];
+      let restoredActiveId = "";
+      let restoredSecondaryId = "";
+      let restoredSplit: SplitMode = "none";
+
+      // 1. Load saved session (previous files, temp buffers, and recent history)
+      const saved = await loadPersistedSession();
+      if (saved) {
+        if (Array.isArray(saved.recentFiles)) {
+          setRecentFiles(saved.recentFiles.slice(0, 25));
+        }
+        if (typeof saved.untitledCounter === "number" && saved.untitledCounter > 1) {
+          untitledCounterRef.current = saved.untitledCounter;
+        }
+
+        if (initialSettings.restorePreviousSession && !initialSettings.openDemoOnStartup) {
+          restoredActiveId = saved.activeTabId || "";
+          restoredSecondaryId = saved.secondaryTabId || "";
+          restoredSplit = saved.splitMode || "none";
+
+          for (const st of saved.tabs) {
+            // Skip demo files during real session restore
+            if (st.path?.startsWith("demo://")) continue;
+
+            if (st.path === null) {
+              // Restore temp / new scratchpad buffer directly!
+              restoredTabs.push({
+                id: st.id,
+                title: st.title,
+                path: null,
+                content: st.content ?? "",
+                savedContent: "",
+                language: st.language,
+                encoding: st.encoding || "UTF-8",
+                lineEnding: st.lineEnding || "LF",
+                isDirty: Boolean(st.content && st.content.length > 0),
+                isPinned: st.isPinned,
+                cursorLine: st.cursorLine || 1,
+                cursorCol: st.cursorCol || 1,
+                cursorCount: 1,
+                selectionLength: 0,
+              });
+              continue;
+            }
+
+            try {
+              if (st.isBinary || isPdfPath(st.path)) {
+                const bin = await readBinaryFile(st.path);
+                restoredTabs.push({
+                  id: st.id,
+                  title: bin.name,
+                  path: bin.path,
+                  content: "",
+                  savedContent: "",
+                  language: "pdf",
+                  encoding: "UTF-8",
+                  lineEnding: "LF",
+                  isDirty: false,
+                  isPinned: st.isPinned,
+                  cursorLine: 1,
+                  cursorCol: 1,
+                  cursorCount: 1,
+                  selectionLength: 0,
+                  isBinary: true,
+                  binaryBase64: bin.base64,
+                  sizeBytes: bin.size_bytes,
+                });
+              } else {
+                const payload = await readFileSmart(st.path);
+                const hasUnsaved = st.isDirty && typeof st.content === "string";
+                restoredTabs.push({
+                  id: st.id,
+                  title: payload.name,
+                  path: payload.path,
+                  content: hasUnsaved ? (st.content as string) : payload.content,
+                  savedContent: payload.content,
+                  language: st.language || detectLanguageFromPath(payload.name),
+                  encoding: (payload.encoding as EncodingName) || st.encoding || "UTF-8",
+                  lineEnding: (payload.line_ending as LineEnding) || st.lineEnding || "LF",
+                  isDirty: hasUnsaved && st.content !== payload.content,
+                  isPinned: st.isPinned,
+                  cursorLine: st.cursorLine || 1,
+                  cursorCol: st.cursorCol || 1,
+                  cursorCount: 1,
+                  selectionLength: 0,
+                });
+              }
+            } catch {
+              // If file was moved/deleted on disk but had unsaved edits, preserve as temp buffer!
+              if (st.isDirty && typeof st.content === "string" && st.content.length > 0) {
+                restoredTabs.push({
+                  id: st.id,
+                  title: `${st.title} (recovered)`,
+                  path: null,
+                  content: st.content,
+                  savedContent: "",
+                  language: st.language,
+                  encoding: st.encoding || "UTF-8",
+                  lineEnding: st.lineEnding || "LF",
+                  isDirty: true,
+                  isPinned: st.isPinned,
+                  cursorLine: st.cursorLine || 1,
+                  cursorCol: st.cursorCol || 1,
+                  cursorCount: 1,
+                  selectionLength: 0,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Also handle CLI launch args (Explorer double-click or "Open with Kunai")
+      const launchTabs: EditorTab[] = [];
+      if (inTauri) {
+        const targets = await getLaunchArgs();
+        if (targets.length > 0) {
+          const folderTarget = targets.find((t) => t.is_dir);
+          const fileTargets = targets.filter((t) => !t.is_dir);
+
+          if (folderTarget) {
+            const name = folderTarget.path.replace(/\\/g, "/").split("/").pop() || folderTarget.path;
+            setWorkspaceRoot(folderTarget.path);
+            setWorkspaceName(name);
+            saveLastWorkspace(folderTarget.path, name);
+          } else if (fileTargets.length > 0 && !workspaceRoot) {
+            const firstNorm = fileTargets[0].path.replace(/\\/g, "/");
+            const lastSlash = firstNorm.lastIndexOf("/");
+            if (lastSlash > 0) {
+              const parentDir = fileTargets[0].path.slice(0, lastSlash);
+              const parentName = parentDir.replace(/\\/g, "/").split("/").pop() || parentDir;
+              setWorkspaceRoot(parentDir);
+              setWorkspaceName(parentName);
+            }
+          }
+
+          for (const ft of fileTargets) {
+            const already = restoredTabs.find((t) => t.path === ft.path);
+            if (already) {
+              restoredActiveId = already.id;
+              continue;
+            }
+            try {
+              if (isPdfPath(ft.path)) {
+                const bin = await readBinaryFile(ft.path);
+                launchTabs.push({
+                  id: makeTabId(),
+                  title: bin.name,
+                  path: bin.path,
+                  content: "",
+                  savedContent: "",
+                  language: "pdf",
+                  encoding: "UTF-8",
+                  lineEnding: "LF",
+                  isDirty: false,
+                  isPinned: false,
+                  cursorLine: 1,
+                  cursorCol: 1,
+                  cursorCount: 1,
+                  selectionLength: 0,
+                  isBinary: true,
+                  binaryBase64: bin.base64,
+                  sizeBytes: bin.size_bytes,
+                });
+              } else {
+                const payload = await readFileSmart(ft.path);
+                launchTabs.push({
+                  id: makeTabId(),
+                  title: payload.name,
+                  path: payload.path,
+                  content: payload.content,
+                  savedContent: payload.content,
+                  language: detectLanguageFromPath(payload.name),
+                  encoding: (payload.encoding as EncodingName) || "UTF-8",
+                  lineEnding: (payload.line_ending as LineEnding) || "LF",
+                  isDirty: false,
+                  isPinned: false,
+                  cursorLine: 1,
+                  cursorCol: 1,
+                  cursorCount: 1,
+                  selectionLength: 0,
+                });
+              }
+            } catch (err) {
+              showToast(
+                "Could not open launch file",
+                err instanceof Error ? err.message : String(err),
+                "error"
+              );
+            }
+          }
+        }
+      }
+
+      const combined = [...restoredTabs, ...launchTabs];
+      if (combined.length > 0) {
+        setTabs((prev) => {
+          const nonDemo = prev.filter((t) => !t.path?.startsWith("demo://"));
+          const existingPaths = new Set(combined.map((t) => t.path).filter(Boolean));
+          const extra = nonDemo.filter((t) => !t.path || !existingPaths.has(t.path));
+          return [...combined, ...extra];
+        });
+        const targetActive =
+          launchTabs[0]?.id ||
+          (combined.some((t) => t.id === restoredActiveId) ? restoredActiveId : combined[0].id);
+        setActiveTabId(targetActive);
+        if (restoredSecondaryId && combined.some((t) => t.id === restoredSecondaryId)) {
+          setSecondaryTabId(restoredSecondaryId);
+        }
+        if (restoredSplit && restoredSplit !== "none" && launchTabs.length === 0) {
+          setSplitMode(restoredSplit);
+        }
+      }
+
+      sessionHydratedRef.current = true;
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-save open session (previous files + unsaved temp buffers + recent list)
+  useEffect(() => {
+    if (!sessionHydratedRef.current) return;
+
+    const persistNow = () => {
+      const realAndTempTabs: PersistedTab[] = tabs
+        .filter((t) => !t.path?.startsWith("demo://"))
+        .map((t) => ({
+          id: t.id,
+          title: t.title,
+          path: t.path,
+          language: t.language,
+          encoding: t.encoding,
+          lineEnding: t.lineEnding,
+          isPinned: t.isPinned,
+          isDirty: t.isDirty,
+          isBinary: t.isBinary,
+          cursorLine: t.cursorLine,
+          cursorCol: t.cursorCol,
+          // Persist full content for temp/new buffers (path === null) or unsaved edits on disk files
+          content:
+            !t.isBinary && (t.path === null || t.isDirty)
+              ? t.content
+              : undefined,
+          updatedAt: Date.now(),
+        }));
+
+      const payload: PersistedSession = {
+        version: 1,
+        tabs: realAndTempTabs,
+        activeTabId: effectiveActiveTabId,
+        secondaryTabId,
+        splitMode,
+        untitledCounter: untitledCounterRef.current,
+        recentFiles: recentFiles.slice(0, 25),
+      };
+      void savePersistedSession(payload);
+    };
+
+    const timer = window.setTimeout(persistNow, 380);
+    window.addEventListener("beforeunload", persistNow);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("beforeunload", persistNow);
+    };
+  }, [tabs, effectiveActiveTabId, secondaryTabId, splitMode, recentFiles]);
 
   const handleNewTab = useCallback(() => {
     const num = untitledCounterRef.current++;
@@ -759,11 +1211,80 @@ export default function App() {
     }
   }, [activeTab, inTauri, updateTab, refreshTree, showToast]);
 
+  const handlePrintActive = useCallback(async () => {
+    if (!activeTab) return;
+    try {
+      if (activeTab.language === "pdf") {
+        window.dispatchEvent(new CustomEvent("kunai:print-pdf"));
+        return;
+      }
+      if (activeTab.language === "markdown") {
+        await printMarkdownDocument(activeTab.title, activeTab.content);
+        return;
+      }
+      await printTextDocument(activeTab.title, activeTab.content);
+    } catch (err) {
+      showToast(
+        "Print failed",
+        err instanceof Error ? err.message : String(err),
+        "error"
+      );
+    }
+  }, [activeTab, showToast]);
+
+  const handleOpenExternalMiniBrowser = useCallback(
+    async (url: string) => {
+      try {
+        await openMiniBrowser(url);
+      } catch (err) {
+        showToast(
+          "Could not open URL",
+          err instanceof Error ? err.message : String(err),
+          "error"
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const archiveClosedTabs = useCallback(
+    (closingTabs: EditorTab[]) => {
+      for (const closing of closingTabs) {
+        if (!closing || closing.path?.startsWith("demo://")) continue;
+        closedTabsRef.current = [closing, ...closedTabsRef.current].slice(0, 25);
+        if (closing.path !== null || closing.content.trim().length > 0) {
+          const snippet = closing.content.replace(/\s+/g, " ").trim().slice(0, 90);
+          recordRecentEntry({
+            id: closing.id,
+            title: closing.title,
+            path: closing.path,
+            language: closing.language,
+            isTemp: closing.path === null,
+            previewText: snippet || undefined,
+            content: closing.path === null ? closing.content : undefined,
+            openedAt: Date.now(),
+          });
+        }
+      }
+    },
+    [recordRecentEntry]
+  );
+
+  const getVisualTabOrder = (list: EditorTab[]): EditorTab[] => {
+    return [...list].sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1;
+      if (!a.isPinned && b.isPinned) return 1;
+      return 0;
+    });
+  };
+
   const handleCloseTab = useCallback(
     (tabId: string) => {
       setTabs((prev) => {
         const idx = prev.findIndex((t) => t.id === tabId);
         if (idx === -1) return prev;
+        const closing = prev[idx];
+        if (closing) archiveClosedTabs([closing]);
         const next = prev.filter((t) => t.id !== tabId);
         if (tabId === effectiveActiveTabId) {
           const fallback = next[Math.min(idx, next.length - 1)];
@@ -772,8 +1293,132 @@ export default function App() {
         return next;
       });
     },
-    [effectiveActiveTabId]
+    [effectiveActiveTabId, archiveClosedTabs]
   );
+
+  const handleCloseOtherTabs = useCallback(
+    (keepId: string) => {
+      setTabs((prev) => {
+        const toClose = prev.filter((t) => t.id !== keepId && !t.isPinned);
+        if (toClose.length === 0) return prev;
+        archiveClosedTabs(toClose);
+        const closeIds = new Set(toClose.map((t) => t.id));
+        const next = prev.filter((t) => !closeIds.has(t.id));
+        if (closeIds.has(effectiveActiveTabId)) {
+          setActiveTabId(keepId);
+        }
+        return next;
+      });
+    },
+    [effectiveActiveTabId, archiveClosedTabs]
+  );
+
+  const handleCloseTabsToRight = useCallback(
+    (anchorId: string) => {
+      setTabs((prev) => {
+        const ordered = getVisualTabOrder(prev);
+        const anchorIdx = ordered.findIndex((t) => t.id === anchorId);
+        if (anchorIdx === -1) return prev;
+        const toClose = ordered.slice(anchorIdx + 1).filter((t) => !t.isPinned);
+        if (toClose.length === 0) return prev;
+        archiveClosedTabs(toClose);
+        const closeIds = new Set(toClose.map((t) => t.id));
+        const next = prev.filter((t) => !closeIds.has(t.id));
+        if (closeIds.has(effectiveActiveTabId)) {
+          setActiveTabId(anchorId);
+        }
+        return next;
+      });
+    },
+    [effectiveActiveTabId, archiveClosedTabs]
+  );
+
+  const handleCloseTabsToLeft = useCallback(
+    (anchorId: string) => {
+      setTabs((prev) => {
+        const ordered = getVisualTabOrder(prev);
+        const anchorIdx = ordered.findIndex((t) => t.id === anchorId);
+        if (anchorIdx <= 0) return prev;
+        const toClose = ordered.slice(0, anchorIdx).filter((t) => !t.isPinned);
+        if (toClose.length === 0) return prev;
+        archiveClosedTabs(toClose);
+        const closeIds = new Set(toClose.map((t) => t.id));
+        const next = prev.filter((t) => !closeIds.has(t.id));
+        if (closeIds.has(effectiveActiveTabId)) {
+          setActiveTabId(anchorId);
+        }
+        return next;
+      });
+    },
+    [effectiveActiveTabId, archiveClosedTabs]
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    setTabs((prev) => {
+      const toClose = prev.filter((t) => !t.isPinned);
+      if (toClose.length === 0) return prev;
+      archiveClosedTabs(toClose);
+      const next = prev.filter((t) => t.isPinned);
+      if (!next.some((t) => t.id === effectiveActiveTabId)) {
+        setActiveTabId(next[0]?.id ?? "");
+      }
+      return next;
+    });
+  }, [effectiveActiveTabId, archiveClosedTabs]);
+
+  const handleOpenRecentFile = useCallback(
+    async (entry: RecentFileEntry) => {
+      if (entry.path) {
+        await handleOpenFileByPath(entry.path);
+        return;
+      }
+      // Reopen saved temp/new buffer!
+      const existing = tabs.find((t) => t.id === entry.id);
+      if (existing) {
+        setActiveTabId(existing.id);
+        return;
+      }
+      const restored: EditorTab = {
+        id: entry.id || makeTabId(),
+        title: entry.title,
+        path: null,
+        content: entry.content ?? "",
+        savedContent: "",
+        language: entry.language || "plaintext",
+        encoding: "UTF-8",
+        lineEnding: "LF",
+        isDirty: Boolean(entry.content && entry.content.length > 0),
+        isPinned: false,
+        cursorLine: 1,
+        cursorCol: 1,
+        cursorCount: 1,
+        selectionLength: 0,
+      };
+      setTabs((prev) => [...prev, restored]);
+      setActiveTabId(restored.id);
+      showToast("Reopened temp buffer", restored.title, "info");
+    },
+    [handleOpenFileByPath, tabs, showToast]
+  );
+
+  const handleReopenClosedTab = useCallback(async () => {
+    const last = closedTabsRef.current.shift();
+    if (last) {
+      if (last.path) {
+        await handleOpenFileByPath(last.path);
+      } else {
+        setTabs((prev) => [...prev, last]);
+        setActiveTabId(last.id);
+      }
+      showToast("Reopened tab", last.title, "info");
+      return;
+    }
+    if (recentFiles.length > 0) {
+      await handleOpenRecentFile(recentFiles[0]);
+      return;
+    }
+    showToast("No recently closed tabs", undefined, "info");
+  }, [handleOpenFileByPath, handleOpenRecentFile, recentFiles, showToast]);
 
   const handlePinTab = useCallback((tabId: string) => {
     setTabs((prev) => {
@@ -941,17 +1586,27 @@ export default function App() {
     [activeTab, cursorInfo.selectionLength, handleContentChange, showToast]
   );
 
+  const handleCancelSearch = useCallback(() => {
+    searchReqIdRef.current += 1;
+    setIsSearching(false);
+    void cancelWorkspaceSearch();
+  }, []);
+
   const handleRunSearch = useCallback(
     async (
       query: string,
       opts: { isRegex: boolean; caseSensitive: boolean; wholeWord: boolean }
     ) => {
       setSearchQuery(query);
+      const reqId = ++searchReqIdRef.current;
       if (!query.trim() || !workspaceRoot) {
         setSearchResults([]);
+        setSearchDurationMs(null);
+        setIsSearching(false);
         return;
       }
       setIsSearching(true);
+      const t0 = performance.now();
       try {
         const matches = await searchWorkspace(
           workspaceRoot,
@@ -961,15 +1616,20 @@ export default function App() {
           opts.wholeWord,
           300
         );
+        if (searchReqIdRef.current !== reqId) return;
         setSearchResults(matches);
+        setSearchDurationMs(Math.max(1, Math.round(performance.now() - t0)));
       } catch (err) {
+        if (searchReqIdRef.current !== reqId) return;
         showToast(
           "Search error",
           err instanceof Error ? err.message : String(err),
           "error"
         );
       } finally {
-        setIsSearching(false);
+        if (searchReqIdRef.current === reqId) {
+          setIsSearching(false);
+        }
       }
     },
     [workspaceRoot, showToast]
@@ -1115,6 +1775,16 @@ export default function App() {
         setSidebarOpen((v) => !v);
         return;
       }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        void handleReopenClosedTab();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+        return;
+      }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         void handleOpenFileDialog();
@@ -1178,6 +1848,7 @@ export default function App() {
     handleFormatDocument,
     handleNewTab,
     handleOpenFileDialog,
+    handleReopenClosedTab,
     handleSaveActiveFile,
     handleToggleAlwaysOpenInPreview,
     handleToggleSideBySidePreview,
@@ -1250,13 +1921,111 @@ export default function App() {
     const openPaths = new Set(
       tabs.map((t) => t.path).filter((p): p is string => Boolean(p))
     );
+    if (quickOpenCache) {
+      return quickOpenCache.map((item) => ({
+        ...item,
+        isOpen: openPaths.has(item.path),
+      }));
+    }
     return flattenTreeFiles(tree, workspaceRoot, openPaths);
-  }, [tree, workspaceRoot, tabs]);
+  }, [quickOpenCache, tree, workspaceRoot, tabs]);
 
   // Command Palette registry
   const commands = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [
       // File
+      {
+        id: "settings.open",
+        label: "Settings: Startup Mode & Link Native File Types",
+        category: "Settings",
+        shortcut: "Ctrl+,",
+        keywords: ["demo", "startup", "associate", "link", "extensions", "default", "windows"],
+        run: () => setSettingsOpen(true),
+      },
+      {
+        id: "settings.toggleDemoStartup",
+        label: settings.openDemoOnStartup
+          ? "Disable Demo Workspace on Startup"
+          : "Enable Demo Workspace on Startup",
+        category: "Settings",
+        keywords: ["demo", "startup", "off"],
+        run: () => {
+          setSettings((s) => {
+            const next = !s.openDemoOnStartup;
+            showToast(
+              next ? "Demo on Startup: ON" : "Demo on Startup: OFF",
+              next
+                ? "Kunai will open sample demo files on launch."
+                : "Kunai will open cleanly or restore your last folder.",
+              "info"
+            );
+            return { ...s, openDemoOnStartup: next };
+          });
+        },
+      },
+      {
+        id: "workspace.loadDemo",
+        label: "Load Demo Workspace Now",
+        category: "File",
+        keywords: ["demo", "sample", "guide"],
+        run: handleLoadDemoWorkspace,
+      },
+      {
+        id: "file.reopenClosed",
+        label: "Reopen Last Closed File / Temp Buffer",
+        category: "File",
+        shortcut: "Ctrl+Shift+T",
+        keywords: ["recent", "temp", "restore", "undo", "closed"],
+        run: () => void handleReopenClosedTab(),
+      },
+      {
+        id: "tabs.closeOthers",
+        label: "Tabs: Close Other Tabs",
+        category: "Tabs",
+        keywords: ["close", "others", "tabs"],
+        run: () => {
+          if (effectiveActiveTabId) handleCloseOtherTabs(effectiveActiveTabId);
+        },
+      },
+      {
+        id: "tabs.closeRight",
+        label: "Tabs: Close Tabs to the Right",
+        category: "Tabs",
+        keywords: ["close", "right", "tabs"],
+        run: () => {
+          if (effectiveActiveTabId) handleCloseTabsToRight(effectiveActiveTabId);
+        },
+      },
+      {
+        id: "tabs.closeLeft",
+        label: "Tabs: Close Tabs to the Left",
+        category: "Tabs",
+        keywords: ["close", "left", "tabs"],
+        run: () => {
+          if (effectiveActiveTabId) handleCloseTabsToLeft(effectiveActiveTabId);
+        },
+      },
+      {
+        id: "tabs.closeAll",
+        label: "Tabs: Close All Unpinned Tabs",
+        category: "Tabs",
+        keywords: ["close", "all", "tabs"],
+        run: handleCloseAllTabs,
+      },
+      {
+        id: "file.print",
+        label: "Print Current Document / PDF",
+        category: "File",
+        keywords: ["print", "pdf", "paper", "export"],
+        run: () => void handlePrintActive(),
+      },
+      {
+        id: "view.htmlBrowser",
+        label: "Toggle Sandboxed HTML Preview & Mini Browser",
+        category: "View",
+        keywords: ["html", "browser", "web", "preview", "sandbox", "url"],
+        run: () => handleChangeSplitMode("browser"),
+      },
       {
         id: "file.new",
         label: "New File",
@@ -1703,18 +2472,27 @@ export default function App() {
 
     return list;
   }, [
+    effectiveActiveTabId,
     handleChangeSplitMode,
+    handleCloseAllTabs,
+    handleCloseOtherTabs,
+    handleCloseTabsToLeft,
+    handleCloseTabsToRight,
     handleConvertFormat,
     handleFormatDocument,
+    handleLoadDemoWorkspace,
     handleNewTab,
     handleOpenFileDialog,
     handleOpenFolderDialog,
     handleOpenFullPreviewOnly,
+    handlePrintActive,
+    handleReopenClosedTab,
     handleRunTransform,
     handleSaveActiveFile,
     handleToggleAlwaysOpenInPreview,
     handleToggleSideBySidePreview,
     settings.alwaysOpenInPreview,
+    settings.openDemoOnStartup,
     showToast,
   ]);
 
@@ -1762,9 +2540,12 @@ export default function App() {
           setPaletteMode("files");
           setPaletteOpen(true);
         }}
+        onNewFile={handleNewTab}
         onOpenFile={() => void handleOpenFileDialog()}
         onOpenFolder={() => void handleOpenFolderDialog()}
         onSaveFile={() => void handleSaveActiveFile()}
+        onPrintFile={() => void handlePrintActive()}
+        onOpenSettings={() => setSettingsOpen(true)}
         isTauri={inTauri}
       />
 
@@ -1786,15 +2567,23 @@ export default function App() {
           tree={tree}
           activeFilePath={activeTab?.path ?? null}
           onOpenFile={(p) => void handleOpenFileByPath(p)}
+          onExpandDirectory={handleExpandDirectory}
+          loadingDirs={loadingDirs}
           onOpenFolder={() => void handleOpenFolderDialog()}
           onRefreshTree={() => void refreshTree()}
           onNewFile={(p) => void handleNewFileInTree(p)}
+          onNewTempFile={handleNewTab}
           onNewFolder={(p) => void handleNewFolderInTree(p)}
           onDeleteEntry={(p) => void handleDeleteEntry(p)}
+          recentFiles={recentFiles}
+          onOpenRecentFile={(entry) => void handleOpenRecentFile(entry)}
+          onClearRecentFiles={() => setRecentFiles([])}
           searchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
           searchResults={searchResults}
           isSearching={isSearching}
+          searchDurationMs={searchDurationMs}
+          onCancelSearch={handleCancelSearch}
           onRunSearch={(q, opts) => void handleRunSearch(q, opts)}
           onJumpToMatch={(m) => void handleJumpToMatch(m)}
           activeTab={activeTab}
@@ -1830,6 +2619,11 @@ export default function App() {
             activeTabId={effectiveActiveTabId}
             onSelectTab={setActiveTabId}
             onCloseTab={handleCloseTab}
+            onCloseOtherTabs={handleCloseOtherTabs}
+            onCloseTabsToRight={handleCloseTabsToRight}
+            onCloseTabsToLeft={handleCloseTabsToLeft}
+            onCloseAllTabs={handleCloseAllTabs}
+            onCopyTabPath={(p) => handleCopyText(p, "Copied file path")}
             onPinTab={handlePinTab}
             onNewTab={handleNewTab}
             onFormatActive={() => void handleFormatDocument(false)}
@@ -1873,6 +2667,7 @@ export default function App() {
                     activeTab.language === "pdf" && activeTab.binaryBase64 ? (
                       <PdfViewer
                         title={activeTab.title}
+                        filePath={activeTab.path}
                         base64Data={activeTab.binaryBase64}
                         sizeBytes={activeTab.sizeBytes}
                         onExtractTextToTab={handleExtractPdfTextToTab}
@@ -1894,17 +2689,111 @@ export default function App() {
                   ) : (
                     <div className="kunai-empty-state">
                       <div className="kunai-empty-title">Kunai</div>
-                      <div>Open a file or create a new buffer to start editing.</div>
+                      <div>Open a folder, file, or PDF to start editing at native speed.</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center", marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="kunai-btn primary"
+                          onClick={() => void handleOpenFolderDialog()}
+                        >
+                          Open Folder
+                        </button>
+                        <button
+                          type="button"
+                          className="kunai-btn"
+                          onClick={() => void handleOpenFileDialog()}
+                        >
+                          Open File (Ctrl+O)
+                        </button>
+                        <button
+                          type="button"
+                          className="kunai-btn"
+                          onClick={handleNewTab}
+                        >
+                          New File (Ctrl+N)
+                        </button>
+                        <button
+                          type="button"
+                          className="kunai-btn"
+                          onClick={() => setSettingsOpen(true)}
+                        >
+                          Link File Types &amp; Settings
+                        </button>
+                        <button
+                          type="button"
+                          className="kunai-btn"
+                          onClick={handleLoadDemoWorkspace}
+                        >
+                          Load Demo
+                        </button>
+                      </div>
                       <div className="kunai-empty-shortcuts">
                         <span>Command Palette</span>
                         <kbd className="kunai-kbd">Ctrl+Shift+P</kbd>
                         <span>Quick Open File</span>
                         <kbd className="kunai-kbd">Ctrl+P</kbd>
+                        <span>Reopen Closed / Temp Tab</span>
+                        <kbd className="kunai-kbd">Ctrl+Shift+T</kbd>
+                        <span>Settings &amp; File Associations</span>
+                        <kbd className="kunai-kbd">Ctrl+,</kbd>
                         <span>Always Open in Preview</span>
                         <kbd className="kunai-kbd">Ctrl+Alt+P</kbd>
                         <span>Preview &amp; Markup Side-by-Side</span>
                         <kbd className="kunai-kbd">Ctrl+Shift+V</kbd>
                       </div>
+                      {recentFiles.length > 0 && (
+                        <div style={{ marginTop: 12, width: "100%", maxWidth: 440 }}>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              textTransform: "uppercase",
+                              letterSpacing: "0.06em",
+                              color: "var(--text-muted)",
+                              marginBottom: 6,
+                              textAlign: "left",
+                            }}
+                          >
+                            Recent Files &amp; Temp Buffers
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {recentFiles.slice(0, 6).map((entry) => (
+                              <button
+                                key={entry.id}
+                                type="button"
+                                className="kunai-btn"
+                                onClick={() => void handleOpenRecentFile(entry)}
+                                style={{
+                                  justifyContent: "space-between",
+                                  width: "100%",
+                                  padding: "6px 10px",
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {entry.title}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: entry.isTemp ? "var(--warning)" : "var(--text-muted)",
+                                    fontFamily: "var(--font-mono)",
+                                    marginLeft: 10,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {entry.isTemp ? "TEMP" : entry.path?.split(/[/\\]/).slice(-2, -1)[0] ?? ""}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1952,6 +2841,7 @@ export default function App() {
                             {secondaryTab.language === "pdf" && secondaryTab.binaryBase64 ? (
                               <PdfViewer
                                 title={secondaryTab.title}
+                                filePath={secondaryTab.path}
                                 base64Data={secondaryTab.binaryBase64}
                                 sizeBytes={secondaryTab.sizeBytes}
                                 onExtractTextToTab={handleExtractPdfTextToTab}
@@ -1972,6 +2862,19 @@ export default function App() {
                               />
                             )}
                           </>
+                        ) : splitMode === "browser" ? (
+                          <HtmlBrowserPane
+                            title={activeTab.title}
+                            htmlContent={activeTab.content}
+                            isHtmlFile={
+                              activeTab.language === "html" ||
+                              /\.html?$/i.test(activeTab.title)
+                            }
+                            isTauri={inTauri}
+                            onOpenExternalMiniBrowser={(u) => void handleOpenExternalMiniBrowser(u)}
+                            onPrintHtml={() => void handlePrintActive()}
+                            onClose={() => setSplitMode("none")}
+                          />
                         ) : (
                           <FormatPreview
                             mode={splitMode === "diff" ? "diff" : "preview"}
@@ -2081,6 +2984,16 @@ export default function App() {
         }}
         totalLines={totalLines}
         currentLine={cursorInfo.line}
+      />
+
+      <SettingsModal
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+        onLoadDemoWorkspace={handleLoadDemoWorkspace}
+        isTauri={inTauri}
+        onToast={showToast}
       />
 
       {isDraggingFile && (

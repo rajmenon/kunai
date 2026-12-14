@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   FolderTree,
   Search,
@@ -17,9 +17,12 @@ import {
   Minimize2,
   Filter,
   Loader2,
+  Clock,
+  FileText,
 } from "lucide-react";
 import type {
   EditorTab,
+  RecentFileEntry,
   SearchMatch,
   SidebarProps,
   SidebarView,
@@ -233,18 +236,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectView,
   width,
   workspaceName,
+  workspaceRoot,
   tree,
   activeFilePath,
   onOpenFile,
+  onExpandDirectory,
+  loadingDirs,
   onOpenFolder,
   onRefreshTree,
   onNewFile,
+  onNewTempFile,
   onNewFolder,
   onDeleteEntry,
+  recentFiles,
+  onOpenRecentFile,
+  onClearRecentFiles,
   searchQuery,
   onSearchQueryChange,
   searchResults,
   isSearching,
+  searchDurationMs,
+  onCancelSearch,
   onRunSearch,
   onJumpToMatch,
   activeTab,
@@ -255,9 +267,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   selectionInfo,
   docStats,
 }) => {
-  // Explorer tree state
-  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  // Explorer tree state: directories start collapsed for instant load on huge folders
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [hoveredPath, setHoveredPath] = useState<string | null>(null);
+  const [recentOpen, setRecentOpen] = useState<boolean>(true);
+
+  // Reset expanded state when switching workspaces
+  useEffect(() => {
+    setExpandedDirs({});
+  }, [workspaceRoot]);
 
   // Search options
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -299,8 +317,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return Array.from(map.entries());
   }, [searchResults]);
 
-  const toggleDir = (path: string) => {
-    setCollapsedDirs((prev) => ({ ...prev, [path]: !prev[path] }));
+  const toggleDir = (node: TreeNode) => {
+    const nextExpanded = !expandedDirs[node.path];
+    setExpandedDirs((prev) => ({ ...prev, [node.path]: nextExpanded }));
+    // Treat both undefined and null (Rust Option::None) as unloaded lazy children
+    if (nextExpanded && node.children == null && onExpandDirectory) {
+      void onExpandDirectory(node.path);
+    }
   };
 
   const toggleGroup = (key: string) => {
@@ -314,7 +337,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderTree = (nodes: TreeNode[], depth = 0): React.ReactNode =>
     nodes.map((node) => {
       const isDir = node.is_dir;
-      const isCollapsed = Boolean(collapsedDirs[node.path]);
+      const isExpanded = Boolean(expandedDirs[node.path]);
+      const isCollapsed = !isExpanded;
+      const isLoadingDir = Boolean(loadingDirs?.[node.path]);
       const isActive = !isDir && activeFilePath === node.path;
       const isHovered = hoveredPath === node.path;
       const extColor = node.extension ? EXT_COLORS[node.extension.toLowerCase()] : undefined;
@@ -322,7 +347,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return (
         <div key={node.path}>
           <div
-            onClick={() => (isDir ? toggleDir(node.path) : onOpenFile(node.path))}
+            onClick={() => (isDir ? toggleDir(node) : onOpenFile(node.path))}
             onMouseEnter={() => setHoveredPath(node.path)}
             onMouseLeave={() => setHoveredPath((cur) => (cur === node.path ? null : cur))}
             title={node.path}
@@ -350,7 +375,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
               {isDir ? (
                 <>
-                  {isCollapsed ? (
+                  {isLoadingDir ? (
+                    <Loader2 size={12} className="kunai-spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  ) : isCollapsed ? (
                     <ChevronRight size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                   ) : (
                     <ChevronDown size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
@@ -413,8 +440,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
 
-          {isDir && !isCollapsed && node.children && node.children.length > 0 && (
-            <div>{renderTree(node.children, depth + 1)}</div>
+          {isDir && !isCollapsed && (
+            <div>
+              {isLoadingDir ? (
+                <div
+                  style={{
+                    paddingLeft: 26 + (depth + 1) * 14,
+                    height: 22,
+                    display: "flex",
+                    alignItems: "center",
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                    fontStyle: "italic",
+                  }}
+                >
+                  Loading…
+                </div>
+              ) : node.children && node.children.length > 0 ? (
+                renderTree(node.children, depth + 1)
+              ) : node.children ? (
+                <div
+                  style={{
+                    paddingLeft: 26 + (depth + 1) * 14,
+                    height: 22,
+                    display: "flex",
+                    alignItems: "center",
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                    fontStyle: "italic",
+                  }}
+                >
+                  (empty)
+                </div>
+              ) : null}
+            </div>
           )}
         </div>
       );
@@ -566,7 +625,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {workspaceName}
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-              <button type="button" onClick={() => onNewFile()} title="New File" style={tinyActionBtn}>
+              <button
+                type="button"
+                onClick={() => (workspaceRoot ? onNewFile() : onNewTempFile ? onNewTempFile() : onNewFile())}
+                title={workspaceRoot ? "New File in Workspace" : "New Temp File (Ctrl+N)"}
+                style={tinyActionBtn}
+              >
                 <FilePlus2 size={13} />
               </button>
               {onNewFolder && (
@@ -588,18 +652,170 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
 
-          <div style={{ flex: 1, overflowY: "auto", padding: "4px 0" }}>
+          <div style={{ flex: 1, overflowY: "auto", padding: "4px 0", minHeight: 0 }}>
             {tree.length === 0 ? (
               <div style={{ padding: 16, textAlign: "center", color: "var(--text-muted)" }}>
-                <p style={{ margin: "0 0 10px" }}>No files in workspace</p>
-                <button type="button" onClick={onOpenFolder} style={primaryMiniBtn}>
-                  Open Folder
-                </button>
+                <p style={{ margin: "0 0 10px" }}>No folder open</p>
+                <div style={{ display: "flex", gap: 6, justifyContent: "center", flexWrap: "wrap" }}>
+                  <button type="button" onClick={onOpenFolder} style={primaryMiniBtn}>
+                    Open Folder
+                  </button>
+                  {onNewTempFile && (
+                    <button
+                      type="button"
+                      onClick={onNewTempFile}
+                      style={{
+                        ...primaryMiniBtn,
+                        background: "var(--bg-primary)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      New File
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               renderTree(tree, 0)
             )}
           </div>
+
+          {/* Collapsible Recent Files & Saved Temp Buffers */}
+          {recentFiles && recentFiles.length > 0 && onOpenRecentFile && (
+            <div
+              style={{
+                borderTop: "1px solid var(--border)",
+                display: "flex",
+                flexDirection: "column",
+                maxHeight: recentOpen ? "38%" : 30,
+                flexShrink: 0,
+                background: "var(--bg-secondary)",
+              }}
+            >
+              <div
+                onClick={() => setRecentOpen((v) => !v)}
+                style={{
+                  ...sectionHeaderStyle,
+                  borderBottom: recentOpen ? "1px solid var(--border-subtle)" : "none",
+                  cursor: "pointer",
+                }}
+              >
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontWeight: 600,
+                    fontSize: 10.5,
+                    letterSpacing: "0.05em",
+                    textTransform: "uppercase",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {recentOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  <Clock size={11} />
+                  <span>Recent &amp; Temp ({recentFiles.length})</span>
+                </span>
+                {onClearRecentFiles && (
+                  <button
+                    type="button"
+                    title="Clear Recent & Temp History"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onClearRecentFiles();
+                    }}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--text-muted)",
+                      fontSize: 10.5,
+                      cursor: "pointer",
+                      padding: "1px 4px",
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {recentOpen && (
+                <div style={{ overflowY: "auto", padding: "3px 4px 6px" }}>
+                  {recentFiles.slice(0, 15).map((entry: RecentFileEntry) => (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      onClick={() => onOpenRecentFile(entry)}
+                      title={entry.path ?? entry.previewText ?? entry.title}
+                      style={{
+                        width: "100%",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        padding: "4px 6px",
+                        borderRadius: 4,
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--text-primary)",
+                        fontSize: 11.5,
+                        cursor: "pointer",
+                        textAlign: "left",
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.background = "var(--bg-hover)";
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.background = "transparent";
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          minWidth: 0,
+                          flex: 1,
+                        }}
+                      >
+                        <FileText
+                          size={12}
+                          style={{
+                            color: entry.isTemp ? "var(--warning)" : "var(--text-muted)",
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {entry.title}
+                        </span>
+                      </span>
+                      {entry.isTemp && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 700,
+                            padding: "1px 4px",
+                            borderRadius: 3,
+                            background: "var(--warning-soft)",
+                            color: "var(--warning)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          TEMP
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -620,14 +836,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               />
               <button
                 type="button"
-                onClick={() => triggerSearch(searchQuery)}
+                onClick={() => (isSearching && onCancelSearch ? onCancelSearch() : triggerSearch(searchQuery))}
+                title={isSearching ? "Stop Search" : "Run Search (Enter)"}
                 style={{
                   ...primaryMiniBtn,
                   padding: "0 9px",
                   flexShrink: 0,
+                  background: isSearching ? "var(--danger)" : primaryMiniBtn.background,
                 }}
               >
-                {isSearching ? <Loader2 size={12} className="spin" /> : "Find"}
+                {isSearching ? "Stop" : "Find"}
               </button>
             </div>
 
@@ -670,8 +888,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   .*
                 </button>
               </div>
-              <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                {searchResults.length} {searchResults.length === 1 ? "match" : "matches"}
+              <span style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                {isSearching
+                  ? "Searching…"
+                  : `${searchResults.length} ${searchResults.length === 1 ? "match" : "matches"}${
+                      searchDurationMs != null && searchQuery ? ` (${searchDurationMs}ms)` : ""
+                    }`}
               </span>
             </div>
           </div>
@@ -679,7 +901,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div style={{ flex: 1, overflowY: "auto", padding: "4px 0" }}>
             {groupedSearch.length === 0 ? (
               <div style={{ padding: 16, textAlign: "center", color: "var(--text-muted)", fontSize: 11.5 }}>
-                {searchQuery ? "No matches found" : "Type a query and press Enter"}
+                {isSearching
+                  ? "Scanning workspace…"
+                  : searchQuery
+                    ? "No matches found"
+                    : "Type a query and press Enter"}
               </div>
             ) : (
               groupedSearch.map(([filePath, matches]) => {

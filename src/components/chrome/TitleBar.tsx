@@ -9,11 +9,15 @@ import {
   Square,
   FolderOpen,
   FilePlus2,
+  FileUp,
   Save,
+  Printer,
+  Globe,
   Palette,
   Check,
   ShieldAlert,
   BookOpenCheck,
+  Settings,
 } from "lucide-react";
 import type { SplitMode, ThemeId, TitleBarProps } from "../../types/editor";
 
@@ -39,9 +43,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onChangeTheme,
   onOpenCommandPalette,
   onOpenQuickOpen,
+  onNewFile,
   onOpenFile,
   onOpenFolder,
   onSaveFile,
+  onPrintFile,
+  onOpenSettings,
   isTauri,
 }) => {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
@@ -105,6 +112,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       title: "Side-by-Side Diff Viewer",
       icon: <GitCompare size={12} />,
       active: splitMode === "diff",
+    },
+    {
+      mode: "browser",
+      label: "HTML",
+      title: "Sandboxed HTML Preview & Zero-Bloat Mini Browser (No JS)",
+      icon: <Globe size={12} />,
+      active: splitMode === "browser",
     },
   ];
 
@@ -208,8 +222,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           }}
         />
 
-        <button type="button" onClick={onOpenFile} title="Open File (Ctrl+O)" style={iconBtnStyle(false)}>
+        <button type="button" onClick={onNewFile} title="New File (Ctrl+N)" style={iconBtnStyle(false)}>
           <FilePlus2 size={13} />
+        </button>
+        <button type="button" onClick={onOpenFile} title="Open File (Ctrl+O)" style={iconBtnStyle(false)}>
+          <FileUp size={13} />
         </button>
         <button type="button" onClick={onOpenFolder} title="Open Folder" style={iconBtnStyle(false)}>
           <FolderOpen size={13} />
@@ -237,6 +254,19 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               }}
             />
           )}
+        </button>
+        <button
+          type="button"
+          onClick={onPrintFile}
+          disabled={!activeTab}
+          title="Print Current Document / PDF"
+          style={{
+            ...iconBtnStyle(false),
+            opacity: activeTab ? 1 : 0.4,
+            cursor: activeTab ? "pointer" : "not-allowed",
+          }}
+        >
+          <Printer size={13} />
         </button>
       </div>
 
@@ -482,6 +512,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="Settings: Startup Mode & Link File Types (Ctrl+,)"
+          style={iconBtnStyle(false)}
+        >
+          <Settings size={14} />
+        </button>
 
         <span
           title={isTauri ? "Running on Native Rust Tauri Engine" : "Running in Browser Preview Mode"}

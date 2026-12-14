@@ -5,25 +5,82 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Manager;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
+    ".hg",
+    ".svn",
     "node_modules",
+    "bower_components",
     "target",
     "dist",
+    "build",
+    "out",
+    "bin",
+    "obj",
+    "vendor",
+    "pods",
+    "deriveddata",
+    "coverage",
     ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
     ".cache",
+    ".gradle",
+    ".idea",
+    ".vscode",
+    ".venv",
+    "venv",
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".dart_tool",
+    ".angular",
+    ".terraform",
+];
+
+const BINARY_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "psd", "ai", "eps",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst",
+    "exe", "dll", "so", "dylib", "pdb", "lib", "a", "o", "obj", "wasm", "node", "msi", "apk", "ipa", "dmg", "iso",
+    "class", "jar", "war", "ear", "pyc", "pyo", "pyd",
+    "mp3", "mp4", "m4a", "mov", "avi", "mkv", "webm", "wav", "flac", "ogg",
+    "ttf", "otf", "woff", "woff2", "eot",
+    "db", "sqlite", "sqlite3", "bin", "dat", "pak", "rlib", "rmeta", "d", "map",
 ];
 
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_BINARY_READ_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_SEARCH_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_SESSION_BYTES: usize = 25 * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SEARCH_DEPTH: usize = 12;
+const MAX_SEARCH_FILES_SCANNED: usize = 30_000;
+const MAX_SEARCH_DURATION_MS: u64 = 8_000;
 const MAX_REGEX_SIZE_BYTES: usize = 1 << 20;
-const DEFAULT_MAX_DEPTH: usize = 8;
+const MAX_DIR_ENTRIES: usize = 10_000;
+const DEFAULT_QUICK_OPEN_MAX_FILES: usize = 2_000;
+const DEFAULT_QUICK_OPEN_MAX_DEPTH: usize = 5;
 const DEFAULT_MAX_RESULTS: usize = 500;
+
+static ACTIVE_SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn is_binary_extension(path: &Path) -> bool {
+    let ext = match path.extension().and_then(|e| e.to_str()) {
+        Some(e) => e,
+        None => return false,
+    };
+    BINARY_EXTENSIONS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(ext))
+}
 
 fn validate_safe_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
@@ -62,6 +119,7 @@ pub struct TreeNode {
     pub is_dir: bool,
     pub size: u64,
     pub extension: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<TreeNode>>,
 }
 
@@ -72,6 +130,14 @@ pub struct SearchMatch {
     pub column: usize,
     pub line_text: String,
     pub match_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickFileEntry {
+    pub path: String,
+    pub name: String,
+    pub relative_path: String,
+    pub extension: Option<String>,
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -346,6 +412,40 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn load_session(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Could not resolve app data dir: {}", e))?;
+    let path = dir.join("session.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta = fs::metadata(&path).map_err(|e| format!("Failed to stat session: {}", e))?;
+    if meta.len() > MAX_SESSION_BYTES as u64 {
+        return Err("Session file exceeds maximum allowed size".to_string());
+    }
+    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read session: {}", e))?;
+    Ok(Some(data))
+}
+
+#[tauri::command]
+pub fn save_session(app: tauri::AppHandle, json: String) -> Result<(), String> {
+    if json.len() > MAX_SESSION_BYTES {
+        return Err("Session payload exceeds maximum allowed size".to_string());
+    }
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Could not resolve app data dir: {}", e))?;
+    if !dir.exists() {
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create app data dir: {}", e))?;
+    }
+    let path = dir.join("session.json");
+    write_atomic(&path, json.as_bytes())
+}
+
+#[tauri::command]
 pub fn write_file_smart(
     path: String,
     content: String,
@@ -434,6 +534,153 @@ fn build_tree_level(dir: &Path, current_depth: usize, max_depth: usize) -> Resul
     Ok(nodes)
 }
 
+/// Fast single-level shallow directory read with ZERO recursion and ZERO extra
+/// per-file metadata syscalls (uses OS directory entry file_type directly).
+pub fn list_dir_children_sync(dir: &str) -> Result<Vec<TreeNode>, String> {
+    validate_safe_path(dir)?;
+    let p = Path::new(dir);
+    if !p.exists() {
+        return Err(format!("Path does not exist: {}", dir));
+    }
+    if !p.is_dir() {
+        return Err(format!("Path is not a directory: {}", dir));
+    }
+
+    let entries = fs::read_dir(p)
+        .map_err(|e| format!("Failed to read directory '{}': {}", p.display(), e))?;
+
+    let mut keyed: Vec<(bool, String, TreeNode)> = Vec::new();
+    for entry_res in entries {
+        if keyed.len() >= MAX_DIR_ENTRIES {
+            break;
+        }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let is_dir = ft.is_dir();
+        let name = entry.file_name().to_string_lossy().to_string();
+
+        if is_dir && is_ignored_dir(&name) {
+            continue;
+        }
+
+        let path = entry.path();
+        let extension = if is_dir {
+            None
+        } else {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        };
+
+        let sort_key = name.to_ascii_lowercase();
+        keyed.push((
+            is_dir,
+            sort_key,
+            TreeNode {
+                name,
+                path: path_to_string(&path),
+                is_dir,
+                size: 0,
+                extension,
+                // None tells the Explorer UI that children are not loaded yet (lazy-load on expand)
+                children: None,
+            },
+        ));
+    }
+
+    keyed.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+    });
+
+    Ok(keyed.into_iter().map(|(_, _, node)| node).collect())
+}
+
+#[tauri::command]
+pub async fn list_dir_children(dir: String) -> Result<Vec<TreeNode>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_dir_children_sync(&dir))
+        .await
+        .map_err(|e| format!("Directory read task failed: {}", e))?
+}
+
+/// Fast bounded file listing for Quick Open (Ctrl+P), invoked ONLY on demand.
+pub fn list_workspace_files_quick_sync(
+    root: &str,
+    max_files: Option<usize>,
+) -> Result<Vec<QuickFileEntry>, String> {
+    validate_safe_path(root)?;
+    let root_path = Path::new(root);
+    if !root_path.exists() || !root_path.is_dir() {
+        return Err(format!("Directory does not exist: {}", root));
+    }
+    let limit = max_files.unwrap_or(DEFAULT_QUICK_OPEN_MAX_FILES).clamp(1, 10_000);
+    let mut results = Vec::new();
+
+    let walker = WalkDir::new(root_path)
+        .max_depth(DEFAULT_QUICK_OPEN_MAX_DEPTH)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                return !is_ignored_dir(&name);
+            }
+            true
+        });
+
+    for entry_res in walker {
+        if results.len() >= limit {
+            break;
+        }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let relative = path
+            .strip_prefix(root_path)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| name.clone());
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        results.push(QuickFileEntry {
+            path: path_to_string(path),
+            name,
+            relative_path: relative,
+            extension,
+        });
+    }
+
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn list_workspace_files_quick(
+    root: String,
+    max_files: Option<usize>,
+) -> Result<Vec<QuickFileEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_workspace_files_quick_sync(&root, max_files))
+        .await
+        .map_err(|e| format!("Quick open index task failed: {}", e))?
+}
+
 #[tauri::command]
 pub fn list_workspace_tree(root: String, max_depth: Option<usize>) -> Result<Vec<TreeNode>, String> {
     validate_safe_path(&root)?;
@@ -444,7 +691,10 @@ pub fn list_workspace_tree(root: String, max_depth: Option<usize>) -> Result<Vec
     if !p.is_dir() {
         return Err(format!("Path is not a directory: {}", root));
     }
-    let depth = max_depth.unwrap_or(DEFAULT_MAX_DEPTH);
+    let depth = max_depth.unwrap_or(0);
+    if depth == 0 {
+        return list_dir_children_sync(&root);
+    }
     build_tree_level(p, 0, depth)
 }
 
@@ -498,13 +748,22 @@ pub fn delete_fs_entry(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn search_workspace(
+pub fn cancel_workspace_search() {
+    ACTIVE_SEARCH_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// High-speed parallel workspace search:
+/// - Skips build/cache dirs and binary extensions BEFORE stat/read
+/// - Zero-copy UTF-8 fast path + whole-file regex pre-check before splitting lines
+/// - Multi-threaded across CPU cores with instant early-exit on max_results or cancel
+pub fn search_workspace_sync(
     root: String,
     query: String,
     is_regex: bool,
     case_sensitive: bool,
     whole_word: bool,
     max_results: Option<usize>,
+    my_gen: u64,
 ) -> Result<Vec<SearchMatch>, String> {
     validate_safe_path(&root)?;
     if query.is_empty() {
@@ -533,19 +792,29 @@ pub fn search_workspace(
         .build()
         .map_err(|e| format!("Invalid search pattern: {}", e))?;
 
-    let limit = max_results.unwrap_or(DEFAULT_MAX_RESULTS);
-    let mut matches = Vec::new();
+    let limit = max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
+    let started = Instant::now();
+    let deadline = Duration::from_millis(MAX_SEARCH_DURATION_MS);
 
-    let walker = WalkDir::new(root_path).into_iter().filter_entry(|entry| {
-        if entry.depth() > 0 && entry.file_type().is_dir() {
-            let name = entry.file_name().to_string_lossy();
-            return !is_ignored_dir(&name);
-        }
-        true
-    });
+    // Phase 1: Fast filtered path collection (skips ignored dirs & binary extensions immediately)
+    let mut candidate_paths: Vec<PathBuf> = Vec::with_capacity(512);
+    let walker = WalkDir::new(root_path)
+        .max_depth(MAX_SEARCH_DEPTH)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() > 0 && entry.file_type().is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                return !is_ignored_dir(&name);
+            }
+            true
+        });
 
     for entry_res in walker {
-        if matches.len() >= limit {
+        if ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen {
+            return Ok(Vec::new());
+        }
+        if candidate_paths.len() >= MAX_SEARCH_FILES_SCANNED || started.elapsed() >= deadline {
             break;
         }
         let entry = match entry_res {
@@ -555,48 +824,170 @@ pub fn search_workspace(
         if !entry.file_type().is_file() {
             continue;
         }
+        let path = entry.path();
+        if is_binary_extension(path) {
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
-            if meta.len() > MAX_SEARCH_FILE_BYTES {
+            if meta.len() == 0 || meta.len() > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
         }
-        let bytes = match fs::read(entry.path()) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if is_probably_binary(&bytes) {
-            continue;
-        }
-        let (decoded, _) = decode_bytes(&bytes);
-        let (text, _) = detect_and_normalize_eol(&decoded);
-        let file_path_str = path_to_string(entry.path());
+        candidate_paths.push(path.to_path_buf());
+    }
 
-        for (idx, line) in text.split('\n').enumerate() {
-            for m in re.find_iter(line) {
-                if matches.len() >= limit {
-                    break;
+    if candidate_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Phase 2: Parallel multi-core scan with zero-copy UTF-8 + whole-file pre-check
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(candidate_paths.len());
+
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let match_count = Arc::new(AtomicUsize::new(0));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let results_mutex: Arc<Mutex<Vec<(usize, Vec<SearchMatch>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let paths_ref = &candidate_paths;
+    let re_ref = &re;
+
+    std::thread::scope(|s| {
+        for _ in 0..num_threads {
+            let next_idx = Arc::clone(&next_idx);
+            let match_count = Arc::clone(&match_count);
+            let stop_flag = Arc::clone(&stop_flag);
+            let results_mutex = Arc::clone(&results_mutex);
+
+            s.spawn(move || {
+                loop {
+                    if stop_flag.load(Ordering::Relaxed)
+                        || ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen
+                        || started.elapsed() >= deadline
+                    {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= paths_ref.len() {
+                        break;
+                    }
+                    let path = &paths_ref[idx];
+                    let bytes = match fs::read(path) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+                    if is_probably_binary(&bytes) {
+                        continue;
+                    }
+
+                    // Zero-copy UTF-8 fast path (avoids 2 full-file String allocations!)
+                    let owned_fallback;
+                    let text: &str = match std::str::from_utf8(&bytes) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let (decoded, _) = decode_bytes(&bytes);
+                            owned_fallback = decoded;
+                            &owned_fallback
+                        }
+                    };
+
+                    // Whole-file fast reject: skip 98% of files without splitting lines!
+                    if !re_ref.is_match(text) {
+                        continue;
+                    }
+
+                    let file_path_str = path_to_string(path);
+                    let mut file_matches = Vec::new();
+
+                    for (line_idx, raw_line) in text.split('\n').enumerate() {
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        for m in re_ref.find_iter(line) {
+                            let prev = match_count.fetch_add(1, Ordering::Relaxed);
+                            if prev >= limit {
+                                stop_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            let col = line[..m.start()].chars().count() + 1;
+                            let line_preview = if line.chars().count() > 300 {
+                                line.chars().take(300).collect::<String>()
+                            } else {
+                                line.to_string()
+                            };
+                            file_matches.push(SearchMatch {
+                                path: file_path_str.clone(),
+                                line_number: line_idx + 1,
+                                column: col,
+                                line_text: line_preview,
+                                match_text: m.as_str().to_string(),
+                            });
+                        }
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+
+                    if !file_matches.is_empty() {
+                        if let Ok(mut guard) = results_mutex.lock() {
+                            guard.push((idx, file_matches));
+                        }
+                    }
                 }
-                let col = line[..m.start()].chars().count() + 1;
-                let line_preview = if line.chars().count() > 400 {
-                    line.chars().take(400).collect::<String>()
-                } else {
-                    line.to_string()
-                };
-                matches.push(SearchMatch {
-                    path: file_path_str.clone(),
-                    line_number: idx + 1,
-                    column: col,
-                    line_text: line_preview,
-                    match_text: m.as_str().to_string(),
-                });
-            }
+            });
+        }
+    });
+
+    if ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen {
+        return Ok(Vec::new());
+    }
+
+    let mut grouped = results_mutex
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    grouped.sort_by_key(|(idx, _)| *idx);
+
+    let mut matches = Vec::with_capacity(limit.min(512));
+    for (_, chunk) in grouped {
+        for item in chunk {
             if matches.len() >= limit {
                 break;
             }
+            matches.push(item);
+        }
+        if matches.len() >= limit {
+            break;
         }
     }
 
     Ok(matches)
+}
+
+#[tauri::command]
+pub async fn search_workspace(
+    root: String,
+    query: String,
+    is_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_results: Option<usize>,
+) -> Result<Vec<SearchMatch>, String> {
+    let my_gen = ACTIVE_SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        search_workspace_sync(
+            root,
+            query,
+            is_regex,
+            case_sensitive,
+            whole_word,
+            max_results,
+            my_gen,
+        )
+    })
+    .await
+    .map_err(|e| format!("Workspace search task failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -709,21 +1100,30 @@ mod tests {
         assert_eq!(tree[2].extension.as_deref(), Some("md"));
 
         // Case-insensitive search
-        let found_ci =
-            search_workspace(root.clone(), "kunaineedle".to_string(), false, false, true, Some(50))
-                .unwrap();
+        let gen = ACTIVE_SEARCH_GEN.load(Ordering::SeqCst);
+        let found_ci = search_workspace_sync(
+            root.clone(),
+            "kunaineedle".to_string(),
+            false,
+            false,
+            true,
+            Some(50),
+            gen,
+        )
+        .unwrap();
         assert_eq!(found_ci.len(), 2);
         assert_eq!(found_ci[0].line_number, 2);
         assert_eq!(found_ci[1].line_number, 3);
 
         // Case-sensitive regex search
-        let found_cs = search_workspace(
+        let found_cs = search_workspace_sync(
             root.clone(),
             "Kunai[A-Z][a-z]+".to_string(),
             true,
             true,
             false,
             Some(50),
+            gen,
         )
         .unwrap();
         assert_eq!(found_cs.len(), 1);
@@ -755,13 +1155,15 @@ mod tests {
 
         let dir = make_temp_dir();
         let root = dir.to_string_lossy().to_string();
-        let re_err = search_workspace(
+        let gen = ACTIVE_SEARCH_GEN.load(Ordering::SeqCst);
+        let re_err = search_workspace_sync(
             root,
             "a{1000}{1000}".to_string(),
             true,
             true,
             false,
             Some(10),
+            gen,
         )
         .unwrap_err();
         assert!(re_err.contains("Invalid search pattern"));
@@ -785,6 +1187,29 @@ mod tests {
 
         let err = read_binary_file("bad\0file.pdf".to_string()).unwrap_err();
         assert!(err.contains("NUL"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lazy_shallow_dir_children_and_quick_open() {
+        let dir = make_temp_dir();
+        let nested = dir.join("deep").join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("leaf.json"), "{}").unwrap();
+        fs::write(dir.join("root.md"), "# hi").unwrap();
+
+        let top = list_dir_children_sync(&dir.to_string_lossy()).unwrap();
+        assert_eq!(top.len(), 2);
+        assert!(top[0].is_dir);
+        assert_eq!(top[0].name, "deep");
+        // Shallow: does NOT recurse into `deep` until expanded
+        assert!(top[0].children.is_none());
+        assert_eq!(top[1].name, "root.md");
+
+        let quick = list_workspace_files_quick_sync(&dir.to_string_lossy(), Some(50)).unwrap();
+        assert_eq!(quick.len(), 2);
+        assert!(quick.iter().any(|f| f.relative_path == "deep/nested/leaf.json"));
 
         let _ = fs::remove_dir_all(&dir);
     }

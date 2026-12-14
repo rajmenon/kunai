@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Plus, X, Pin, Sparkles, Eye, ShieldAlert, Columns2 } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Plus, X, Pin, Sparkles, Eye, ShieldAlert, Columns2, Copy } from "lucide-react";
 import type { LanguageId, TabBarProps } from "../../types/editor";
 
 const LANG_META: Record<LanguageId, { color: string; badge: string }> = {
@@ -30,6 +30,11 @@ export const TabBar: React.FC<TabBarProps> = ({
   activeTabId,
   onSelectTab,
   onCloseTab,
+  onCloseOtherTabs,
+  onCloseTabsToRight,
+  onCloseTabsToLeft,
+  onCloseAllTabs,
+  onCopyTabPath,
   onPinTab,
   onNewTab,
   onFormatActive,
@@ -39,6 +44,33 @@ export const TabBar: React.FC<TabBarProps> = ({
   previewBlockedReason,
 }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    tabId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    const onScroll = () => setContextMenu(null);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [contextMenu]);
 
   const sortedTabs = [...tabs].sort((a, b) => {
     if (a.isPinned && !b.isPinned) return -1;
@@ -90,6 +122,16 @@ export const TabBar: React.FC<TabBarProps> = ({
               aria-selected={isActive}
               title={tab.path ?? tab.title}
               onClick={() => onSelectTab(tab.id)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                const maxX = Math.max(8, window.innerWidth - 220);
+                const maxY = Math.max(8, window.innerHeight - 250);
+                setContextMenu({
+                  tabId: tab.id,
+                  x: Math.min(e.clientX, maxX),
+                  y: Math.min(e.clientY, maxY),
+                });
+              }}
               onMouseEnter={() => setHoveredId(tab.id)}
               onMouseLeave={() => setHoveredId((prev) => (prev === tab.id ? null : prev))}
               onAuxClick={(e) => {
@@ -320,6 +362,186 @@ export const TabBar: React.FC<TabBarProps> = ({
           </span>
         </button>
       </div>
+      {/* Right-Click Tab Context Menu */}
+      {contextMenu && (() => {
+        const targetIdx = sortedTabs.findIndex((t) => t.id === contextMenu.tabId);
+        const targetTab = targetIdx >= 0 ? sortedTabs[targetIdx] : null;
+        if (!targetTab) return null;
+
+        const hasCloseableOthers = sortedTabs.some(
+          (t) => t.id !== targetTab.id && !t.isPinned
+        );
+        const hasCloseableRight = sortedTabs
+          .slice(targetIdx + 1)
+          .some((t) => !t.isPinned);
+        const hasCloseableLeft = sortedTabs
+          .slice(0, targetIdx)
+          .some((t) => !t.isPinned);
+        const hasAnyCloseable = sortedTabs.some((t) => !t.isPinned);
+
+        const menuItemStyle = (disabled = false): React.CSSProperties => ({
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          padding: "6px 10px",
+          borderRadius: 5,
+          border: "none",
+          background: "transparent",
+          color: disabled ? "var(--text-muted)" : "var(--text-primary)",
+          opacity: disabled ? 0.45 : 1,
+          fontSize: 12,
+          fontFamily: "var(--font-sans)",
+          cursor: disabled ? "default" : "pointer",
+          textAlign: "left",
+        });
+
+        const hoverOn = (e: React.MouseEvent<HTMLButtonElement>, disabled = false) => {
+          if (!disabled) e.currentTarget.style.background = "var(--bg-hover)";
+        };
+        const hoverOff = (e: React.MouseEvent<HTMLButtonElement>) => {
+          e.currentTarget.style.background = "transparent";
+        };
+
+        return (
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{
+              position: "fixed",
+              left: contextMenu.x,
+              top: contextMenu.y,
+              minWidth: 205,
+              padding: 4,
+              borderRadius: 8,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-lg)",
+              zIndex: 220,
+              display: "flex",
+              flexDirection: "column",
+              gap: 1,
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={targetTab.isPinned}
+              style={menuItemStyle(targetTab.isPinned)}
+              onMouseEnter={(e) => hoverOn(e, targetTab.isPinned)}
+              onMouseLeave={hoverOff}
+              onClick={() => {
+                setContextMenu(null);
+                onCloseTab(targetTab.id);
+              }}
+            >
+              <span>Close</span>
+              <span style={{ fontSize: 10, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                Ctrl+W
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasCloseableOthers}
+              style={menuItemStyle(!hasCloseableOthers)}
+              onMouseEnter={(e) => hoverOn(e, !hasCloseableOthers)}
+              onMouseLeave={hoverOff}
+              onClick={() => {
+                setContextMenu(null);
+                onCloseOtherTabs(targetTab.id);
+              }}
+            >
+              <span>Close Other Tabs</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasCloseableRight}
+              style={menuItemStyle(!hasCloseableRight)}
+              onMouseEnter={(e) => hoverOn(e, !hasCloseableRight)}
+              onMouseLeave={hoverOff}
+              onClick={() => {
+                setContextMenu(null);
+                onCloseTabsToRight(targetTab.id);
+              }}
+            >
+              <span>Close Tabs to the Right</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasCloseableLeft}
+              style={menuItemStyle(!hasCloseableLeft)}
+              onMouseEnter={(e) => hoverOn(e, !hasCloseableLeft)}
+              onMouseLeave={hoverOff}
+              onClick={() => {
+                setContextMenu(null);
+                onCloseTabsToLeft(targetTab.id);
+              }}
+            >
+              <span>Close Tabs to the Left</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasAnyCloseable}
+              style={menuItemStyle(!hasAnyCloseable)}
+              onMouseEnter={(e) => hoverOn(e, !hasAnyCloseable)}
+              onMouseLeave={hoverOff}
+              onClick={() => {
+                setContextMenu(null);
+                onCloseAllTabs();
+              }}
+            >
+              <span>Close All Tabs</span>
+            </button>
+
+            <div style={{ height: 1, background: "var(--border-subtle)", margin: "3px 4px" }} />
+
+            <button
+              type="button"
+              role="menuitem"
+              style={menuItemStyle(false)}
+              onMouseEnter={(e) => hoverOn(e, false)}
+              onMouseLeave={hoverOff}
+              onClick={() => {
+                setContextMenu(null);
+                onPinTab(targetTab.id);
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Pin size={11} />
+                <span>{targetTab.isPinned ? "Unpin Tab" : "Pin Tab"}</span>
+              </span>
+            </button>
+
+            {targetTab.path && onCopyTabPath && (
+              <button
+                type="button"
+                role="menuitem"
+                style={menuItemStyle(false)}
+                onMouseEnter={(e) => hoverOn(e, false)}
+                onMouseLeave={hoverOff}
+                onClick={() => {
+                  setContextMenu(null);
+                  if (targetTab.path) onCopyTabPath(targetTab.path);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Copy size={11} />
+                  <span>Copy Path</span>
+                </span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -22,6 +22,70 @@ export interface BinaryFilePayload {
   modified_ms: number;
 }
 
+export interface LaunchTarget {
+  path: string;
+  is_dir: boolean;
+}
+
+export interface ExtensionAssociation {
+  extension: string;
+  group: string;
+  description: string;
+  linked: boolean;
+}
+
+export interface FileAssociationStatus {
+  supported: boolean;
+  exe_path: string;
+  context_menu_linked: boolean;
+  extensions: ExtensionAssociation[];
+}
+
+export interface QuickFileEntry {
+  path: string;
+  name: string;
+  relative_path: string;
+  extension: string | null;
+}
+
+export interface PersistedTab {
+  id: string;
+  title: string;
+  path: string | null;
+  language: LanguageId;
+  encoding: EncodingName;
+  lineEnding: LineEnding;
+  isPinned: boolean;
+  isDirty: boolean;
+  isBinary?: boolean;
+  cursorLine: number;
+  cursorCol: number;
+  /** Stored for temp/new buffers (path === null) or dirty unsaved edits */
+  content?: string;
+  updatedAt: number;
+}
+
+export interface RecentFileEntry {
+  id: string;
+  title: string;
+  path: string | null;
+  language: LanguageId;
+  isTemp: boolean;
+  previewText?: string;
+  content?: string;
+  openedAt: number;
+}
+
+export interface PersistedSession {
+  version: 1;
+  tabs: PersistedTab[];
+  activeTabId: string;
+  secondaryTabId: string;
+  splitMode: SplitMode;
+  untitledCounter: number;
+  recentFiles: RecentFileEntry[];
+}
+
 export interface TreeNode {
   name: string;
   path: string;
@@ -124,7 +188,7 @@ export type EncodingName =
 
 export type SidebarView = "explorer" | "search" | "outline" | "utilities";
 
-export type SplitMode = "none" | "editor" | "preview" | "preview-only" | "diff";
+export type SplitMode = "none" | "editor" | "preview" | "preview-only" | "diff" | "browser";
 
 export type PaletteMode = "commands" | "files" | "goto";
 
@@ -177,6 +241,9 @@ export interface EditorSettings {
   showMinimap: boolean;
   showLineNumbers: boolean;
   alwaysOpenInPreview: boolean;
+  openDemoOnStartup: boolean;
+  rememberLastWorkspace: boolean;
+  restorePreviousSession: boolean;
 }
 
 export interface ToastMessage {
@@ -242,15 +309,23 @@ export interface SidebarProps {
   tree: TreeNode[];
   activeFilePath: string | null;
   onOpenFile: (path: string) => void;
+  onExpandDirectory?: (dirPath: string) => Promise<void> | void;
+  loadingDirs?: Record<string, boolean>;
   onOpenFolder: () => void;
   onRefreshTree: () => void;
   onNewFile: (parentPath?: string) => void;
+  onNewTempFile?: () => void;
   onNewFolder?: (parentPath?: string) => void;
   onDeleteEntry?: (path: string) => void;
+  recentFiles?: RecentFileEntry[];
+  onOpenRecentFile?: (entry: RecentFileEntry) => void;
+  onClearRecentFiles?: () => void;
   searchQuery: string;
   onSearchQueryChange: (q: string) => void;
   searchResults: SearchMatch[];
   isSearching: boolean;
+  searchDurationMs?: number | null;
+  onCancelSearch?: () => void;
   onRunSearch: (
     query: string,
     opts: { isRegex: boolean; caseSensitive: boolean; wholeWord: boolean }
@@ -303,9 +378,12 @@ export interface TitleBarProps {
   onChangeTheme: (theme: ThemeId) => void;
   onOpenCommandPalette: () => void;
   onOpenQuickOpen: () => void;
+  onNewFile: () => void;
   onOpenFile: () => void;
   onOpenFolder: () => void;
   onSaveFile: () => void;
+  onPrintFile: () => void;
+  onOpenSettings: () => void;
   isTauri: boolean;
 }
 
@@ -314,6 +392,11 @@ export interface TabBarProps {
   activeTabId: string;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
+  onCloseOtherTabs: (keepId: string) => void;
+  onCloseTabsToRight: (anchorId: string) => void;
+  onCloseTabsToLeft: (anchorId: string) => void;
+  onCloseAllTabs: () => void;
+  onCopyTabPath?: (path: string) => void;
   onPinTab: (id: string) => void;
   onNewTab: () => void;
   onFormatActive: () => void;

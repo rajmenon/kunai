@@ -421,3 +421,55 @@ export function sanitizeMarkdownHtml(rawHtml: string): string {
 
   return container.innerHTML;
 }
+
+/**
+ * Defense-in-depth HTML cleaner for Kunai's opt-in Sandboxed HTML Browser Pane.
+ * Used IN ADDITION to <iframe sandbox=""> (empty sandbox blocks ALL scripts,
+ * same-origin access, forms, popups, and top navigation at the WebView2 kernel).
+ */
+export function sanitizeHtmlForSandboxPreview(rawHtml: string): string {
+  const cspMeta =
+    '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'; object-src \'none\'; base-uri \'none\';">';
+
+  if (!rawHtml.trim()) {
+    return `<!doctype html><html><head>${cspMeta}</head><body></body></html>`;
+  }
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(rawHtml, "text/html");
+
+  // Strip all active/scriptable elements
+  const forbidden = doc.querySelectorAll(
+    "script, object, embed, applet, iframe, frame, frameset, base, meta[http-equiv='refresh']"
+  );
+  forbidden.forEach((el) => el.remove());
+
+  // Strip inline event handlers and unsafe URI schemes from all remaining elements
+  const allEls = doc.querySelectorAll("*");
+  allEls.forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = stripControlChars(attr.value).toLowerCase();
+      if (name.startsWith("on") || name === "srcdoc" || name === "formaction") {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (
+        (name === "href" || name === "src" || name === "action" || name === "xlink:href") &&
+        (val.startsWith("javascript:") || val.startsWith("vbscript:") || val.startsWith("data:text/html"))
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+
+  // Inject strict CSP meta tag at top of <head>
+  if (doc.head) {
+    const meta = doc.createElement("meta");
+    meta.setAttribute("http-equiv", "Content-Security-Policy");
+    meta.setAttribute("content", "script-src 'none'; object-src 'none'; base-uri 'none';");
+    doc.head.insertBefore(meta, doc.head.firstChild);
+  }
+
+  return "<!doctype html>\n" + doc.documentElement.outerHTML;
+}

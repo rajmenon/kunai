@@ -52,11 +52,16 @@ Scriptable and executable files (`.html`, `.svg`, `.js`, `.ts`, `.sh`, `.rs`, et
   - `Ctrl+/` — Toggle comment
 - **Command Palette & Navigation**:
   - `Ctrl+Shift+P` — Fuzzy Command Palette
-  - `Ctrl+P` — Quick Open workspace files
+  - `Ctrl+P` — On-demand Quick Open workspace files
   - `Ctrl+G` — Go to line
   - `Ctrl+F` / `Ctrl+H` — Regex, Case, Whole-Word, and In-Selection Find & Replace
-  - `Ctrl+Shift+F` — Fast Rust workspace-wide search
-- **Sublime-Style Minimap**, code folding, bracket matching, indent guides, multi-tab pinning, and 4 built-in themes (**Zed One Dark**, **Sublime Mariana**, **Tokyo Night**, **Catppuccin Latte**).
+  - `Ctrl+Shift+F` — Multi-core parallel Rust workspace search with live Stop & millisecond timing
+  - `Ctrl+Shift+T` — Reopen last closed file or temporary buffer
+  - `Ctrl+,` — Settings: Startup mode, Hot Exit, and Windows native file associations
+- **Blistering-Fast Lazy Explorer**: Shallow 1-level directory loading with zero recursive stalls on large folders — subfolders expand lazily on click.
+- **Hot Exit & Temp Buffer Persistence**: Automatically remembers open files, unsaved edits, and new/temporary scratchpad buffers across restarts, plus a **Recent & Temp** drawer in Explorer.
+- **Tab Management & Themes**: Right-click any tab for **Close Others**, **Close to the Right**, **Close to the Left**, **Close All**, **Pin/Unpin**, and **Copy Path**; Sublime-style minimap, code folding, and 4 built-in themes (**Zed One Dark**, **Sublime Mariana**, **Tokyo Night**, **Catppuccin Latte**).
+- **Windows Native File Associations (`HKCU`)**: Link Kunai to any supported file types (`.md`, `.json`, `.yaml`, `.toml`, `.xml`, `.csv`, `.pdf`, `.rs`, `.ts`, `.py`, etc.) plus Explorer **"Open with Kunai"** right-click menu — zero Administrator elevation required.
 
 ### Modern Formats & Secure Pretty Previews
 - **Always Open in Preview (`Ctrl+Alt+P`)**: Persisted toggle that automatically opens safe formats in clean full-pane preview.
@@ -66,7 +71,9 @@ Scriptable and executable files (`.html`, `.svg`, `.js`, `.ts`, `.sh`, `.rs`, et
   - **JSON / YAML / TOML** (pretty-printed formatted view + Interactive Tree Inspector + live **JSONPath** query + 1-click JSON ↔ YAML ↔ TOML ↔ CSV conversion)
   - **XML / CSS / SQL** (pretty-printed, indented, syntax-colored text preview)
   - **CSV / TSV** (aligned pretty text + escaped Data Table)
-  - **Fast Sandboxed PDF Viewer**: HiDPI lazy canvas rendering (`IntersectionObserver`), offline bundled PDF.js worker, thumbnails & bookmarks rail, `Fit Width` / `Fit Page` / `Ctrl+Wheel` zoom, rotation, in-PDF full-text search (`Ctrl+F`), split-pane PDF + notes/code, and 1-click **Extract Text to Tab** — zero `<iframe>` and PDF scripting disabled.
+  - **Fast Sandboxed PDF Viewer**: HiDPI lazy canvas rendering (`IntersectionObserver`), offline bundled PDF.js worker, thumbnails & bookmarks rail, `Fit Width` / `Fit Page` / `Ctrl+Wheel` zoom, rotation, in-PDF full-text search (`Ctrl+F`), split-pane PDF + notes/code, 1-click **Extract Text to Tab**, and fast **PDF Print Bar** (Current Page, Page Range, or instant System Vector Print) — zero `<iframe>` and PDF scripting disabled.
+  - **Zero-Bloat Sandboxed HTML Preview & Isolated Mini Browser**: Opt-in live HTML/CSS preview inside a strict empty `<iframe sandbox="">` (scripts disabled) with Desktop/Tablet/Mobile viewport presets, plus an isolated WebView2 Mini Browser window for `http://`/`https://` URLs with zero Tauri IPC privileges.
+  - **Native Print**: Crisp printing for PDFs (page range / system vector print), sanitized Markdown, and wrapped monospace code.
 - **Live Linting & Validation**: Real-time line/column diagnostics for JSON, YAML, TOML, and XML.
 
 ### Notepad++ Power Utilities (Native Rust Engine)
